@@ -11,7 +11,7 @@
     RtAudio WWW site: http://www.music.mcgill.ca/~gary/rtaudio/
 
     RtAudio: realtime audio i/o C++ classes
-    Copyright (c) 2001-2022 Gary P. Scavone
+    Copyright (c) 2001-2023 Gary P. Scavone
 
     Permission is hereby granted, free of charge, to any person
     obtaining a copy of this software and associated documentation files
@@ -39,15 +39,23 @@
 */
 /************************************************************************/
 
-// RtAudio: Version 6.0.0beta1
+// RtAudio: Version 6.0.1
 
 #include "RtAudio.h"
 #include <iostream>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <climits>
 #include <cmath>
 #include <algorithm>
+#include <locale>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+using namespace rt::audio;
 
 // Static variable definitions.
 const unsigned int RtApi::MAX_SAMPLE_RATES = 14;
@@ -56,34 +64,55 @@ const unsigned int RtApi::SAMPLE_RATES[] = {
   32000, 44100, 48000, 88200, 96000, 176400, 192000
 };
 
-#if defined(_WIN32) || defined(__CYGWIN__)
+template<typename T> inline
+std::string convertCharPointerToStdString(const T *text);
+
+template<> inline
+std::string convertCharPointerToStdString(const char *text)
+{
+  return text;
+}
+
+template<> inline
+std::string convertCharPointerToStdString(const wchar_t* text)
+{
+  if (!text)
+    return std::string();
+#if defined(_MSC_VER)
+  const int wchars = (int)wcslen(text);
+  // how many characters are required after conversion?
+  const int nchars = WideCharToMultiByte(CP_UTF8, 0, text, wchars, 0, 0, 0, 0);
+  if (!nchars)
+    return std::string();
+  // create buffer
+  std::string nret(nchars, 0);
+  // do the conversion
+  WideCharToMultiByte(CP_UTF8, 0, text, wchars, &nret[0], nchars, 0, 0);
+  return nret;
+#else
+  std::string result;
+  char dest[MB_CUR_MAX];
+  // get number of wide characters in text
+  const size_t length = wcslen(text);
+  for (size_t i = 0; i < length; i++) {
+    // get number of converted bytes
+    const int bytes = wctomb(dest, text[i]);
+    // protect against buffer overflow from conversion errors,
+    // or if the buffer is full and therefore not null-terminated
+    for (int j = 0; j < bytes; j++) {
+      result += dest[j];
+    }
+  }
+  return result;
+#endif
+}
+
+#if defined(_MSC_VER)
   #define MUTEX_INITIALIZE(A) InitializeCriticalSection(A)
   #define MUTEX_DESTROY(A)    DeleteCriticalSection(A)
   #define MUTEX_LOCK(A)       EnterCriticalSection(A)
   #define MUTEX_UNLOCK(A)     LeaveCriticalSection(A)
-
-  #include "tchar.h"
-
-  template<typename T> inline
-  std::string convertCharPointerToStdString(const T *text);
-
-  template<> inline
-  std::string convertCharPointerToStdString(const char *text)
-  {
-    return std::string(text);
-  }
-
-  template<> inline
-  std::string convertCharPointerToStdString(const wchar_t *text)
-  {
-    int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
-    std::string s( length-1, '\0' );
-    WideCharToMultiByte(CP_UTF8, 0, text, -1, &s[0], length, NULL, NULL);
-    return s;
-  }
-
-#elif defined(__unix__) || defined(__APPLE__)
-  // pthread API
+#else
   #define MUTEX_INITIALIZE(A) pthread_mutex_init(A, NULL)
   #define MUTEX_DESTROY(A)    pthread_mutex_destroy(A)
   #define MUTEX_LOCK(A)       pthread_mutex_lock(A)
@@ -241,6 +270,8 @@ public:
 #endif
 
 #if defined(__WINDOWS_WASAPI__)
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
 
 struct IMMDeviceEnumerator;
 
@@ -259,7 +290,7 @@ public:
 
 private:
   bool coInitialized_;
-  IMMDeviceEnumerator* deviceEnumerator_;
+  ComPtr<IMMDeviceEnumerator> deviceEnumerator_;
   std::vector< std::pair< std::string, bool> > deviceIds_;
 
   void probeDevices( void ) override;
@@ -298,7 +329,7 @@ public:
   void callbackEvent( void );
 
   private:
-  std::vector< std::string > deviceIds_;
+  std::vector<std::pair<std::string, unsigned int>> deviceIdPairs_;
   
   void probeDevices( void ) override;
   bool probeDeviceInfo( RtAudio::DeviceInfo &info, std::string name );
@@ -381,6 +412,88 @@ public:
 
 #endif
 
+#if defined(__LINUX_PIPE__)
+
+#include <unordered_map>
+
+#include <pipewire/extensions/metadata.h>
+#include <pipewire/impl.h>
+#include <pipewire/pipewire.h>
+#include <spa/param/audio/format-utils.h>
+#include <spa/utils/json.h>
+#include <spa/utils/result.h>
+
+class RtApiPipe : public RtApi
+{
+
+public:
+  RtApiPipe();
+  ~RtApiPipe();
+
+  RtAudio::Api getCurrentApi() override { return RtAudio::LINUX_PIPE; }
+
+  void closeStream( void ) override;
+
+  RtAudioErrorType startStream( void ) override;
+  RtAudioErrorType stopStream( void ) override;
+  RtAudioErrorType abortStream( void ) override;
+
+private:
+  static void inputStateChanged( void *data, pw_stream_state old,
+                                 pw_stream_state state, const char *error );
+
+  static void inputAddBuffer( void *data, pw_buffer *buffer );
+
+  static void processInput( void *data );
+  static void processOutput( void *data );
+
+  void probeDevices( void ) override;
+  bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
+                        unsigned int firstChannel, unsigned int sampleRate,
+                        RtAudioFormat format, unsigned int *bufferSize,
+                        RtAudio::StreamOptions *options ) override;
+
+  const std::unordered_map<RtAudioFormat, spa_audio_format> pFormats =
+  {
+    { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8P },
+    { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16P },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24P },
+    { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32P },
+    { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32P },
+    { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64P }
+  };
+
+  const std::unordered_map<RtAudioFormat, spa_audio_format> iFormats =
+  {
+    { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8 },
+    { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16 },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24 },
+    { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32 },
+    { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32 },
+    { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64 }
+  };
+
+  pw_thread_loop *loop = nullptr;
+  pw_context *context = nullptr;
+  pw_core *core = nullptr;
+
+  pw_stream *input = nullptr;
+  pw_stream *output = nullptr;
+
+  spa_hook inputListener;
+  spa_hook outputListener;
+
+  pw_stream_events inputEvents = { 0 };
+  pw_stream_events outputEvents = { 0 };
+
+  pw_link *link = nullptr;
+
+  void *inputBuffer = nullptr;
+
+};
+
+#endif
+
 #if defined(__RTAUDIO_DUMMY__)
 
 class RtApiDummy: public RtApi
@@ -425,6 +538,7 @@ const char* rtaudio_api_names[][2] = {
   { "jack"        , "Jack" },
   { "pulse"       , "Pulse" },
   { "oss"         , "OpenSoundSystem" },
+  { "pipe"        , "PipeWire" },
   { "asio"        , "ASIO" },
   { "wasapi"      , "WASAPI" },
   { "ds"          , "DirectSound" },
@@ -451,6 +565,9 @@ extern "C" const RtAudio::Api rtaudio_compiled_apis[] = {
 #endif
 #if defined(__LINUX_OSS__)
   RtAudio::LINUX_OSS,
+#endif
+#if defined(__LINUX_PIPE__)
+  RtAudio::LINUX_PIPE,
 #endif
 #if defined(__WINDOWS_ASIO__)
   RtAudio::WINDOWS_ASIO,
@@ -517,48 +634,56 @@ RtAudio::Api RtAudio :: getCompiledApiByDisplayName( const std::string &name )
   return RtAudio::UNSPECIFIED;
 }
 
-void RtAudio :: openRtApi( RtAudio::Api api )
+void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback )
 {
-  if ( rtapi_ )
-    delete rtapi_;
-  rtapi_ = 0;
-
+  rtapi_.reset();
 #if defined(__UNIX_JACK__)
   if ( api == UNIX_JACK )
-    rtapi_ = new RtApiJack();
+    rtapi_.reset(new RtApiJack());
 #endif
 #if defined(__LINUX_ALSA__)
   if ( api == LINUX_ALSA )
-    rtapi_ = new RtApiAlsa();
+    rtapi_.reset(new RtApiAlsa());
 #endif
 #if defined(__LINUX_PULSE__)
   if ( api == LINUX_PULSE )
-    rtapi_ = new RtApiPulse();
+    rtapi_.reset(new RtApiPulse());
 #endif
 #if defined(__LINUX_OSS__)
   if ( api == LINUX_OSS )
-    rtapi_ = new RtApiOss();
+    rtapi_.reset(new RtApiOss());
+#endif
+#if defined(__LINUX_PIPE__)
+  if ( api == LINUX_PIPE )
+    rtapi_.reset(new RtApiPipe());
 #endif
 #if defined(__WINDOWS_ASIO__)
   if ( api == WINDOWS_ASIO )
-    rtapi_ = new RtApiAsio();
+    rtapi_.reset(new RtApiAsio());
 #endif
 #if defined(__WINDOWS_WASAPI__)
   if ( api == WINDOWS_WASAPI )
-    rtapi_ = new RtApiWasapi();
+    rtapi_.reset(new RtApiWasapi());
 #endif
 #if defined(__WINDOWS_DS__)
   if ( api == WINDOWS_DS )
-    rtapi_ = new RtApiDs();
+    rtapi_.reset(new RtApiDs());
 #endif
 #if defined(__MACOSX_CORE__)
   if ( api == MACOSX_CORE )
-    rtapi_ = new RtApiCore();
+    rtapi_.reset(new RtApiCore());
 #endif
 #if defined(__RTAUDIO_DUMMY__)
   if ( api == RTAUDIO_DUMMY )
-    rtapi_ = new RtApiDummy();
+    rtapi_.reset(new RtApiDummy());
 #endif
+
+  // Install the error callback (if any) as soon as the API object exists, so
+  // that warnings and errors emitted while the caller probes the API (e.g.
+  // RtAudio constructor device enumeration) are routed to the user's
+  // callback rather than being printed to stderr.
+  if ( rtapi_ && errorCallback )
+    rtapi_->setErrorCallback( errorCallback );
 }
 
 RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
@@ -567,11 +692,11 @@ RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
 
   std::string errorMessage;
   if ( api != UNSPECIFIED ) {
-    // Attempt to open the specified API.
-    openRtApi( api );
+    // Attempt to open the specified API.  Any error callback is
+    // installed by openRtApi() as soon as the API object is created.
+    openRtApi( api, errorCallback );
 
     if ( rtapi_ ) {
-      if ( errorCallback ) rtapi_->setErrorCallback( errorCallback );
       return;
     }
 
@@ -589,13 +714,12 @@ RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
   std::vector< RtAudio::Api > apis;
   getCompiledApi( apis );
   for ( unsigned int i=0; i<apis.size(); i++ ) {
-    openRtApi( apis[i] );
+    openRtApi( apis[i], errorCallback );
     if ( rtapi_ && (rtapi_->getDeviceNames()).size() > 0 )
       break;
   }
 
   if ( rtapi_ ) {
-    if ( errorCallback ) rtapi_->setErrorCallback( errorCallback );
     return;
   }
 
@@ -609,12 +733,6 @@ RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
   else
     std::cerr << '\n' << errorMessage << '\n' << std::endl;
   abort();
-}
-
-RtAudio :: ~RtAudio()
-{
-  if ( rtapi_ )
-    delete rtapi_;
 }
 
 RtAudioErrorType RtAudio :: openStream( RtAudio::StreamParameters *outputParameters,
@@ -731,7 +849,7 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
       return error( RTAUDIO_SYSTEM_ERROR );
   }
 
-  stream_.callbackInfo.callback = (void *) callback;
+  stream_.callbackInfo.callback = callback;
   stream_.callbackInfo.userData = userData;
 
   if ( options ) options->numberOfBuffers = stream_.nBuffers;
@@ -766,7 +884,7 @@ void RtApi :: probeDevices( void )
 unsigned int RtApi :: getDeviceCount( void )
 {
   probeDevices();
-  return deviceList_.size();
+  return (unsigned int)deviceList_.size();
 }
 
 std::vector<unsigned int> RtApi :: getDeviceIds( void )
@@ -1408,6 +1526,8 @@ static OSStatus callbackHandler( AudioDeviceID inDevice,
                                  void* infoPointer )
 {
   CallbackInfo *info = (CallbackInfo *) infoPointer;
+  if(info == NULL || info->object == NULL)
+    return kAudioHardwareUnspecifiedError;
 
   RtApiCore *object = (RtApiCore *) info->object;
   if ( object->callbackEvent( inDevice, inInputData, outOutputData ) == false )
@@ -1457,9 +1577,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
                                           KAUDIOOBJECTPROPERTYELEMENT };
 
   // Setup for stream mode.
-  bool isInput = false;
   if ( mode == INPUT ) {
-    isInput = true;
     property.mScope = kAudioDevicePropertyScopeInput;
   }
 
@@ -1783,7 +1901,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   stream_.deviceFormat[mode] = RTAUDIO_FLOAT32;
 
   if ( streamCount == 1 )
-    stream_.nDeviceChannels[mode] = description.mChannelsPerFrame;
+    stream_.nDeviceChannels[mode] = streamChannels;
   else // multiple streams
     stream_.nDeviceChannels[mode] = channels;
   stream_.nUserChannels[mode] = channels;
@@ -1833,7 +1951,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // Allocate necessary internal buffers.
   unsigned long bufferBytes;
   bufferBytes = stream_.nUserChannels[mode] * *bufferSize * formatBytes( stream_.userFormat );
-  stream_.userBuffer[mode] = (char *) malloc( bufferBytes * sizeof(char) );
+  stream_.userBuffer[mode] = (char *) calloc( bufferBytes, 1 );
   if ( stream_.userBuffer[mode] == NULL ) {
     errorText_ = "RtApiCore::probeDeviceOpen: error allocating user buffer memory.";
     goto error;
@@ -1856,7 +1974,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     if ( makeBuffer ) {
       bufferBytes *= *bufferSize;
       if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
-      stream_.deviceBuffer = (char *) calloc( bufferBytes, sizeof(char) );
+      stream_.deviceBuffer = (char *) calloc( bufferBytes, 1 );
       if ( stream_.deviceBuffer == NULL ) {
         errorText_ = "RtApiCore::probeDeviceOpen: error allocating device buffer memory.";
         goto error;
@@ -1982,7 +2100,7 @@ void RtApiCore :: closeStream( void )
         }
       }
 
-      if ( handle->disconnectListenerAdded[0] ) {
+      if ( handle->disconnectListenerAdded[1] ) {
         property.mSelector = kAudioDevicePropertyDeviceIsAlive;
         if (AudioObjectRemovePropertyListener( handle->id[1], &property, streamDisconnectListener, (void *) &stream_.callbackInfo ) != noErr) {
           errorText_ = "RtApiCore::closeStream(): error removing disconnect property listener!";
@@ -2017,9 +2135,11 @@ void RtApiCore :: closeStream( void )
   }
 
   // Destroy pthread condition variable.
-  pthread_cond_signal( &handle->condition ); // signal condition variable in case stopStream is blocked
-  pthread_cond_destroy( &handle->condition );
-  delete handle;
+  if ( handle ) {
+    pthread_cond_signal( &handle->condition ); // signal condition variable in case stopStream is blocked
+    pthread_cond_destroy( &handle->condition );
+    delete handle;
+  }
   stream_.apiHandle = 0;
 
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
@@ -2201,12 +2321,107 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   }
 
   AudioDeviceID outputDevice = handle->id[0];
+  AudioDeviceID inputDevice = handle->id[1];
+
+  // Read the input before invoking the user callback, so that the
+  // callback receives the input of the current cycle, not the input
+  // of the previous one. With two different devices, this function
+  // is called separately for the input device and only stores the
+  // input here. Don't bother draining input.
+  if ( handle->drainCounter == 0 &&
+       ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) ) {
+
+    if ( handle->nStreams[1] == 1 ) {
+      if ( stream_.doConvertBuffer[1] ) { // convert directly from CoreAudio stream buffer
+        convertBuffer( stream_.userBuffer[1],
+                       (char *) inBufferList->mBuffers[handle->iStream[1]].mData,
+                       stream_.convertInfo[1] );
+      }
+      else { // copy to user buffer
+        memcpy( stream_.userBuffer[1],
+                inBufferList->mBuffers[handle->iStream[1]].mData,
+                inBufferList->mBuffers[handle->iStream[1]].mDataByteSize );
+      }
+    }
+    else { // read from multiple streams
+      Float32 *outBuffer = (Float32 *) stream_.userBuffer[1];
+      if ( stream_.doConvertBuffer[1] ) outBuffer = (Float32 *) stream_.deviceBuffer;
+
+      if ( stream_.deviceInterleaved[1] == false ) { // mono mode
+        UInt32 bufferBytes = inBufferList->mBuffers[handle->iStream[1]].mDataByteSize;
+        for ( unsigned int i=0; i<stream_.nUserChannels[1]; i++ ) {
+          memcpy( (void *)&outBuffer[i*stream_.bufferSize],
+                  inBufferList->mBuffers[handle->iStream[1]+i].mData, bufferBytes );
+        }
+      }
+      else { // read from multiple multi-channel streams
+        UInt32 streamChannels, channelsLeft, inJump, outJump, outOffset;
+        Float32 *out, *in;
+
+        bool outInterleaved = ( stream_.userInterleaved ) ? true : false;
+        UInt32 outChannels = stream_.nUserChannels[1];
+        if ( stream_.doConvertBuffer[1] ) {
+          outInterleaved = true; // device buffer will always be interleaved for nStreams > 1 and not mono mode
+          outChannels = stream_.nDeviceChannels[1];
+        }
+
+        if ( outInterleaved ) outOffset = 1;
+        else outOffset = stream_.bufferSize;
+
+        channelsLeft = outChannels;
+        for ( unsigned int i=0; i<handle->nStreams[1]; i++ ) {
+          out = outBuffer;
+          in = (Float32 *) inBufferList->mBuffers[handle->iStream[1]+i].mData;
+          streamChannels = inBufferList->mBuffers[handle->iStream[1]+i].mNumberChannels;
+
+          inJump = 0;
+          // Account for possible channel offset in first stream
+          if ( i == 0 && stream_.channelOffset[1] > 0 ) {
+            streamChannels -= stream_.channelOffset[1];
+            inJump = stream_.channelOffset[1];
+            in += inJump;
+          }
+
+          // Account for possible unread channels at end of the last stream
+          if ( streamChannels > channelsLeft ) {
+            inJump = streamChannels - channelsLeft;
+            streamChannels = channelsLeft;
+          }
+
+          // Determine output buffer offsets and skips
+          if ( outInterleaved ) {
+            outJump = outChannels;
+            out += outChannels - channelsLeft;
+          }
+          else {
+            outJump = 1;
+            out += (outChannels - channelsLeft) * outOffset;
+          }
+
+          for ( unsigned int i=0; i<stream_.bufferSize; i++ ) {
+            for ( unsigned int j=0; j<streamChannels; j++ ) {
+              out[j*outOffset] = *in++;
+            }
+            out += outJump;
+            in += inJump;
+          }
+          channelsLeft -= streamChannels;
+        }
+      }
+
+      if ( stream_.doConvertBuffer[1] ) { // convert from our internal "device" buffer
+        convertBuffer( stream_.userBuffer[1],
+                       stream_.deviceBuffer,
+                       stream_.convertInfo[1] );
+      }
+    }
+  }
 
   // Invoke user callback to get fresh output data UNLESS we are
   // draining stream or duplex mode AND the input/output devices are
   // different AND this function is called for the input device.
   if ( handle->drainCounter == 0 && ( stream_.mode != DUPLEX || deviceId == outputDevice ) ) {
-    RtAudioCallback callback = (RtAudioCallback) info->callback;
+    RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
     if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
@@ -2329,103 +2544,8 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     }
   }
 
-  // Don't bother draining input
-  if ( handle->drainCounter ) {
+  if ( handle->drainCounter )
     handle->drainCounter++;
-    goto unlock;
-  }
-
-  AudioDeviceID inputDevice;
-  inputDevice = handle->id[1];
-  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) {
-
-    if ( handle->nStreams[1] == 1 ) {
-      if ( stream_.doConvertBuffer[1] ) { // convert directly from CoreAudio stream buffer
-        convertBuffer( stream_.userBuffer[1],
-                       (char *) inBufferList->mBuffers[handle->iStream[1]].mData,
-                       stream_.convertInfo[1] );
-      }
-      else { // copy to user buffer
-        memcpy( stream_.userBuffer[1],
-                inBufferList->mBuffers[handle->iStream[1]].mData,
-                inBufferList->mBuffers[handle->iStream[1]].mDataByteSize );
-      }
-    }
-    else { // read from multiple streams
-      Float32 *outBuffer = (Float32 *) stream_.userBuffer[1];
-      if ( stream_.doConvertBuffer[1] ) outBuffer = (Float32 *) stream_.deviceBuffer;
-
-      if ( stream_.deviceInterleaved[1] == false ) { // mono mode
-        UInt32 bufferBytes = inBufferList->mBuffers[handle->iStream[1]].mDataByteSize;
-        for ( unsigned int i=0; i<stream_.nUserChannels[1]; i++ ) {
-          memcpy( (void *)&outBuffer[i*stream_.bufferSize],
-                  inBufferList->mBuffers[handle->iStream[1]+i].mData, bufferBytes );
-        }
-      }
-      else { // read from multiple multi-channel streams
-        UInt32 streamChannels, channelsLeft, inJump, outJump, outOffset;
-        Float32 *out, *in;
-
-        bool outInterleaved = ( stream_.userInterleaved ) ? true : false;
-        UInt32 outChannels = stream_.nUserChannels[1];
-        if ( stream_.doConvertBuffer[1] ) {
-          outInterleaved = true; // device buffer will always be interleaved for nStreams > 1 and not mono mode
-          outChannels = stream_.nDeviceChannels[1];
-        }
-
-        if ( outInterleaved ) outOffset = 1;
-        else outOffset = stream_.bufferSize;
-
-        channelsLeft = outChannels;
-        for ( unsigned int i=0; i<handle->nStreams[1]; i++ ) {
-          out = outBuffer;
-          in = (Float32 *) inBufferList->mBuffers[handle->iStream[1]+i].mData;
-          streamChannels = inBufferList->mBuffers[handle->iStream[1]+i].mNumberChannels;
-
-          inJump = 0;
-          // Account for possible channel offset in first stream
-          if ( i == 0 && stream_.channelOffset[1] > 0 ) {
-            streamChannels -= stream_.channelOffset[1];
-            inJump = stream_.channelOffset[1];
-            in += inJump;
-          }
-
-          // Account for possible unread channels at end of the last stream
-          if ( streamChannels > channelsLeft ) {
-            inJump = streamChannels - channelsLeft;
-            streamChannels = channelsLeft;
-          }
-
-          // Determine output buffer offsets and skips
-          if ( outInterleaved ) {
-            outJump = outChannels;
-            out += outChannels - channelsLeft;
-          }
-          else {
-            outJump = 1;
-            out += (outChannels - channelsLeft) * outOffset;
-          }
-
-          for ( unsigned int i=0; i<stream_.bufferSize; i++ ) {
-            for ( unsigned int j=0; j<streamChannels; j++ ) {
-              out[j*outOffset] = *in++;
-            }
-            out += outJump;
-            in += inJump;
-          }
-          channelsLeft -= streamChannels;
-        }
-      }
-      
-      if ( stream_.doConvertBuffer[1] ) { // convert from our internal "device" buffer
-        convertBuffer( stream_.userBuffer[1],
-                       stream_.deviceBuffer,
-                       stream_.convertInfo[1] );
-      }
-    }
-  }
-
- unlock:
 
   // Make sure to only tick duplex stream time once if using two devices
   if ( stream_.mode == DUPLEX ) {
@@ -2519,6 +2639,8 @@ const char* RtApiCore :: getErrorCode( OSStatus code )
 
 #include <unistd.h>
 #include <cstdio>
+#include <atomic>
+#include <ctime>
 
 // A structure to hold various information related to the Jack API
 // implementation.
@@ -2528,11 +2650,12 @@ struct JackHandle {
   std::string deviceName[2];
   bool xrun[2];
   pthread_cond_t condition;
-  int drainCounter;       // Tracks callback counts when draining
-  bool internalDrain;     // Indicates if stop is initiated from callback or not.
+  std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
+  std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
+  bool drained;           // Set by the process thread once an external stop has drained; guarded by stream_.mutex
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), drainCounter(0), internalDrain(false), drained(false) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -2880,7 +3003,12 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       goto error;
     }
 
-    if ( pthread_cond_init(&handle->condition, NULL) ) {
+    pthread_condattr_t conditionAttr;
+    pthread_condattr_init( &conditionAttr );
+    pthread_condattr_setclock( &conditionAttr, CLOCK_MONOTONIC ); // stopStream() waits with a timeout
+    int conditionError = pthread_cond_init( &handle->condition, &conditionAttr );
+    pthread_condattr_destroy( &conditionAttr );
+    if ( conditionError ) {
       errorText_ = "RtApiJack::probeDeviceOpen: error initializing pthread condition variable.";
       goto error;
     }
@@ -3065,6 +3193,15 @@ RtAudioErrorType RtApiJack :: startStream( void )
   */
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
+
+  // Reset the drain state before jack_activate(), so the process thread
+  // never sees these being written concurrently.
+  handle->drainCounter = 0;
+  handle->internalDrain = false;
+  MUTEX_LOCK( &stream_.mutex );
+  handle->drained = false;
+  MUTEX_UNLOCK( &stream_.mutex );
+
   int result = jack_activate( handle->client );
   if ( result ) {
     errorText_ = "RtApiJack::startStream(): unable to activate JACK client!";
@@ -3118,8 +3255,6 @@ RtAudioErrorType RtApiJack :: startStream( void )
     free(ports);
   }
 
-  handle->drainCounter = 0;
-  handle->internalDrain = false;
   stream_.state = STREAM_RUNNING;
 
  unlock:
@@ -3140,10 +3275,28 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
 
-    if ( handle->drainCounter == 0 ) {
-      handle->drainCounter = 2;
-      pthread_cond_wait( &handle->condition, &stream_.mutex ); // block until signaled
+    // The process thread signals under stream_.mutex once the output
+    // has drained.  Wait on a predicate so that a spurious wakeup, or a
+    // signal sent before we start waiting, cannot be missed.  The wait
+    // is bounded in case the process callback stops being called (for
+    // example a stalled server); jack_deactivate() follows either way.
+    // The mutex must be released before jack_deactivate(), which waits
+    // for the process callback to return.
+    int expected = 0;
+    MUTEX_LOCK( &stream_.mutex );
+    if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) ) {
+      double seconds = 1.0 + 20.0 * stream_.bufferSize / ( stream_.sampleRate ? stream_.sampleRate : 1 );
+      struct timespec deadline;
+      clock_gettime( CLOCK_MONOTONIC, &deadline );
+      deadline.tv_sec += (time_t) seconds;
+      deadline.tv_nsec += (long) ( ( seconds - (time_t) seconds ) * 1e9 );
+      if ( deadline.tv_nsec >= 1000000000L ) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+      while ( !handle->drained ) {
+        if ( pthread_cond_timedwait( &handle->condition, &stream_.mutex, &deadline ) != 0 )
+          break; // timed out (or failed): deactivate anyway
+      }
     }
+    MUTEX_UNLOCK( &stream_.mutex );
   }
 
   jack_deactivate( handle->client );
@@ -3162,9 +3315,21 @@ RtAudioErrorType RtApiJack :: abortStream( void )
   }
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
-  handle->drainCounter = 2;
+  // Skip the drain, unless a drain or stop is already in progress.
+  int expected = 0;
+  handle->drainCounter.compare_exchange_strong( expected, 2 );
 
   return stopStream();
+}
+
+// Called from the JACK process thread to wake a stopStream() that is
+// waiting for the output to drain.
+static void jackSignalDrained( JackHandle *handle, pthread_mutex_t *mutex )
+{
+  MUTEX_LOCK( mutex );
+  handle->drained = true;
+  pthread_cond_signal( &handle->condition );
+  MUTEX_UNLOCK( mutex );
 }
 
 // This function will be called by a spawned thread when the user
@@ -3178,7 +3343,7 @@ static void *jackStopStream( void *ptr )
   RtApiJack *object = (RtApiJack *) info->object;
 
   object->stopStream();
-  pthread_exit( NULL );
+  return NULL;
 }
 
 bool RtApiJack :: callbackEvent( unsigned long nframes )
@@ -3202,17 +3367,23 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
   if ( handle->drainCounter > 3 ) {
     ThreadHandle threadId;
 
-    stream_.state = STREAM_STOPPING;
-    if ( handle->internalDrain == true )
-      pthread_create( &threadId, NULL, jackStopStream, info );
-    else // external call to stopStream()
-      pthread_cond_signal( &handle->condition );
+    int expected = 4;
+    if ( !handle->drainCounter.compare_exchange_strong( expected, 5 ) )
+      return SUCCESS; // already handled for this stop
+
+    if ( handle->internalDrain == true ) {
+      stream_.state = STREAM_STOPPING;
+      if ( pthread_create( &threadId, NULL, jackStopStream, info ) == 0 )
+        pthread_detach( threadId );
+    }
+    else // external call to stopStream(), which is waiting for this
+      jackSignalDrained( handle, &stream_.mutex );
     return SUCCESS;
   }
 
   // Invoke user callback first, to get fresh output data.
   if ( handle->drainCounter == 0 ) {
-    RtAudioCallback callback = (RtAudioCallback) info->callback;
+    RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
     if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
@@ -3227,14 +3398,20 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( cbReturnValue == 2 ) {
       stream_.state = STREAM_STOPPING;
-      handle->drainCounter = 2;
+      // If an external stopStream() started a drain meanwhile, it is
+      // waiting; we are aborting, so wake it now.
+      if ( handle->drainCounter.exchange( 2 ) != 0 )
+        jackSignalDrained( handle, &stream_.mutex );
       ThreadHandle id;
-      pthread_create( &id, NULL, jackStopStream, info );
+      if ( pthread_create( &id, NULL, jackStopStream, info ) == 0 )
+        pthread_detach( id );
       return SUCCESS;
     }
     else if ( cbReturnValue == 1 ) {
-      handle->drainCounter = 1;
-      handle->internalDrain = true;
+      // An external stopStream() may already have started a drain; keep it.
+      int expected = 0;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
+        handle->internalDrain = true;
     }
   }
 
@@ -3326,6 +3503,7 @@ static ASIOCallbacks asioCallbacks;
 static ASIODriverInfo driverInfo;
 static CallbackInfo *asioCallbackInfo;
 static bool asioXRun;
+static bool streamOpen = false; // Tracks whether any instance of RtAudio has a stream open
 
 struct AsioHandle {
   int drainCounter;       // Tracks callback counts when draining
@@ -3341,6 +3519,8 @@ struct AsioHandle {
 static const char* getAsioErrorString( ASIOError result );
 static void sampleRateChanged( ASIOSampleRate sRate );
 static long asioMessages( long selector, long value, void* message, double* opt );
+static void bufferSwitch( long index, ASIOBool processNow );
+static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, long index, ASIOBool processNow );
 
 RtApiAsio :: RtApiAsio()
 {
@@ -3350,12 +3530,19 @@ RtApiAsio :: RtApiAsio()
   coInitialized_ = false;
   HRESULT hr = CoInitialize( NULL ); 
   if ( FAILED(hr) ) {
-    errorText_ = "RtApiAsio::ASIO requires a single-threaded appartment. Call CoInitializeEx(0,COINIT_APARTMENTTHREADED)";
+    errorText_ = "RtApiAsio::ASIO requires a single-threaded apartment. Call CoInitializeEx(0,COINIT_APARTMENTTHREADED)";
     error( RTAUDIO_WARNING );
   }
   coInitialized_ = true;
 
-  drivers.removeCurrentDriver();
+  // Check whether another RtAudio instance has an ASIO stream open.
+  if ( streamOpen ) {
+    errorText_ = "RtApiAsio(): Another RtAudio ASIO stream is open, functionality may be limited.";
+    error( RTAUDIO_WARNING );
+  }
+  else
+    drivers.removeCurrentDriver();
+
   driverInfo.asioVersion = 2;
 
   // See note in DirectSound implementation about GetDesktopWindow().
@@ -3372,6 +3559,12 @@ void RtApiAsio :: probeDevices( void )
 {
   // See list of required functionality in RtApi::probeDevices().
 
+  if ( streamOpen ) {
+    errorText_ = "RtApiAsio::probeDevices: Another RtAudio ASIO stream is open, cannot probe devices.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+    
   unsigned int nDevices = drivers.asioGetNumDev();
   if ( nDevices == 0 ) {
     deviceList_.clear();
@@ -3417,9 +3610,13 @@ void RtApiAsio :: probeDevices( void )
 
   // Asio doesn't provide default devices so call the getDefault
   // functions, which will set the first available input and output
-  // devices as the defaults.
-  getDefaultInputDevice();
-  getDefaultOutputDevice();
+  // devices as the defaults. Don't call getDefaultXXXDevice if
+  // deviceList is empty.
+  if(deviceList_.size() > 0)
+  {
+    getDefaultInputDevice();
+    getDefaultOutputDevice();
+  }
 }
 
 bool RtApiAsio :: probeDeviceInfo( RtAudio::DeviceInfo &info )
@@ -3433,6 +3630,7 @@ bool RtApiAsio :: probeDeviceInfo( RtAudio::DeviceInfo &info )
 
   ASIOError result = ASIOInit( &driverInfo );
   if ( result != ASE_OK ) {
+    drivers.removeCurrentDriver();
     errorStream_ << "RtApiAsio::probeDeviceInfo: error (" << getAsioErrorString( result ) << ") initializing driver (" << info.name << ").";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -3443,6 +3641,7 @@ bool RtApiAsio :: probeDeviceInfo( RtAudio::DeviceInfo &info )
   long inputChannels, outputChannels;
   result = ASIOGetChannels( &inputChannels, &outputChannels );
   if ( result != ASE_OK ) {
+    ASIOExit();
     drivers.removeCurrentDriver();
     errorStream_ << "RtApiAsio::probeDeviceInfo: error (" << getAsioErrorString( result ) << ") getting channel count (" << info.name << ").";
     errorText_ = errorStream_.str();
@@ -3474,6 +3673,7 @@ bool RtApiAsio :: probeDeviceInfo( RtAudio::DeviceInfo &info )
   if ( info.inputChannels <= 0 ) channelInfo.isInput = false;
   result = ASIOGetChannelInfo( &channelInfo );
   if ( result != ASE_OK ) {
+    ASIOExit();
     drivers.removeCurrentDriver();
     errorStream_ << "RtApiAsio::probeDeviceInfo: error (" << getAsioErrorString( result ) << ") getting driver channel info (" << info.name << ").";
     errorText_ = errorStream_.str();
@@ -3493,6 +3693,7 @@ bool RtApiAsio :: probeDeviceInfo( RtAudio::DeviceInfo &info )
   else if ( channelInfo.type == ASIOSTInt24MSB || channelInfo.type == ASIOSTInt24LSB )
     info.nativeFormats |= RTAUDIO_SINT24;
 
+  ASIOExit();
   drivers.removeCurrentDriver();
   return true;
 }
@@ -3501,6 +3702,16 @@ static void bufferSwitch( long index, ASIOBool /*processNow*/ )
 {
   RtApiAsio *object = (RtApiAsio *) asioCallbackInfo->object;
   object->callbackEvent( index );
+}
+
+// Some drivers call bufferSwitchTimeInfo() regardless of what the host answers to
+// kAsioSupportsTimeInfo, so this callback must not be left NULL: those drivers would
+// call through a null pointer and take the process down. We make no use of the time
+// info, so hand the work to bufferSwitch().
+static ASIOTime *bufferSwitchTimeInfo( ASIOTime * /*timeInfo*/, long index, ASIOBool processNow )
+{
+  bufferSwitch( index, processNow );
+  return 0L;
 }
 
 bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
@@ -3532,6 +3743,10 @@ bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // Only load the driver once for duplex stream.
   ASIOError result;
   if ( !isDuplexInput ) {
+    if ( streamOpen ) {
+      errorText_ = "RtApiAsio::probeDeviceOpen: Another RtAudio ASIO stream is open, cannot open more than one at a time.";
+      return FAILURE;
+    }
     if ( !drivers.loadDriver( const_cast<char *>(driverName.c_str()) ) ) {
       errorStream_ << "RtApiAsio::probeDeviceOpen: unable to load driver (" << driverName << ").";
       errorText_ = errorStream_.str();
@@ -3540,6 +3755,7 @@ bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     result = ASIOInit( &driverInfo );
     if ( result != ASE_OK ) {
+      drivers.removeCurrentDriver();
       errorStream_ << "RtApiAsio::probeDeviceOpen: error (" << getAsioErrorString( result ) << ") initializing driver (" << driverName << ").";
       errorText_ = errorStream_.str();
       return FAILURE;
@@ -3775,7 +3991,7 @@ bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   asioCallbacks.bufferSwitch = &bufferSwitch;
   asioCallbacks.sampleRateDidChange = &sampleRateChanged;
   asioCallbacks.asioMessage = &asioMessages;
-  asioCallbacks.bufferSwitchTimeInfo = NULL;
+  asioCallbacks.bufferSwitchTimeInfo = &bufferSwitchTimeInfo;
   result = ASIOCreateBuffers( handle->bufferInfos, nChannels, stream_.bufferSize, &asioCallbacks );
   if ( result != ASE_OK ) {
     // Standard method failed. This can happen with strict/misbehaving drivers that return valid buffer size ranges
@@ -3849,6 +4065,7 @@ bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // here.
   if ( stream_.doConvertBuffer[mode] ) setConvertInfo( mode, 0 );
 
+  streamOpen = true;
   return SUCCESS;
 
  error:
@@ -3859,6 +4076,7 @@ bool RtApiAsio :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     if ( buffersAllocated )
       ASIODisposeBuffers();
 
+    ASIOExit();
     drivers.removeCurrentDriver();
 
     if ( handle ) {
@@ -3897,7 +4115,17 @@ void RtApiAsio :: closeStream()
     stream_.state = STREAM_STOPPED;
     ASIOStop();
   }
+
+  stream_.state = STREAM_CLOSED;
+  CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
+  if ( info->deviceDisconnected ) {
+    // This could be either a disconnect or a sample rate change.
+    errorText_ = "RtApiAsio: the streaming device was disconnected or the sample rate changed, closing stream!";
+    error( RTAUDIO_DEVICE_DISCONNECT );
+  }
+  
   ASIODisposeBuffers();
+  ASIOExit();
   drivers.removeCurrentDriver();
 
   AsioHandle *handle = (AsioHandle *) stream_.apiHandle;
@@ -3920,13 +4148,12 @@ void RtApiAsio :: closeStream()
     free( stream_.deviceBuffer );
     stream_.deviceBuffer = 0;
   }
-
+  
   clearStreamInfo();
+  streamOpen = false;
   //stream_.mode = UNINITIALIZED;
   //stream_.state = STREAM_CLOSED;
 }
-
-bool stopThreadCalled = false;
 
 RtAudioErrorType RtApiAsio :: startStream()
 {
@@ -3959,8 +4186,6 @@ RtAudioErrorType RtApiAsio :: startStream()
   asioXRun = false;
 
  unlock:
-  stopThreadCalled = false;
-
   if ( result == ASE_OK ) return RTAUDIO_NO_ERROR;
   return error( RTAUDIO_SYSTEM_ERROR );
 }
@@ -3979,7 +4204,17 @@ RtAudioErrorType RtApiAsio :: stopStream()
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
     if ( handle->drainCounter == 0 ) {
       handle->drainCounter = 2;
-      WaitForSingleObject( handle->condition, INFINITE );  // block until signaled
+      // The drain is signaled from the driver's buffer switch callback, so a
+      // driver that never calls back (one that did not start, or lost its
+      // device) would block here for good. Wait a few buffers' worth, then
+      // stop the driver anyway.
+      DWORD timeout = 1000;
+      if ( stream_.sampleRate > 0 )
+        timeout += (DWORD) ( 4000.0 * stream_.bufferSize / stream_.sampleRate );
+      if ( WaitForSingleObject( handle->condition, timeout ) == WAIT_TIMEOUT ) {
+        errorText_ = "RtApiAsio::stopStream: the driver did not drain the stream, stopping it anyway.";
+        error( RTAUDIO_WARNING );
+      }
     }
   }
 
@@ -4015,17 +4250,23 @@ RtAudioErrorType RtApiAsio :: abortStream()
   return RTAUDIO_NO_ERROR;
 }
 
-// This function will be called by a spawned thread when the user
+// This function will be called by a spawned thread when: 1. The user
 // callback function signals that the stream should be stopped or
-// aborted.  It is necessary to handle it this way because the
-// callbackEvent() function must return before the ASIOStop()
-// function will return.
+// aborted; or 2. When a signal is received indicating that the device
+// sample rate has changed or it has been disconnected.  It is
+// necessary to handle it this way because the callbackEvent() or
+// signaling function must return before the ASIOStop() function will
+// return (or the driver can be removed).
 static unsigned __stdcall asioStopStream( void *ptr )
 {
   CallbackInfo *info = (CallbackInfo *) ptr;
   RtApiAsio *object = (RtApiAsio *) info->object;
 
-  object->stopStream();
+  if ( info->deviceDisconnected == false )
+    object->stopStream(); // drain the stream
+  else
+    object->closeStream(); // disconnect or sample rate change ... close the stream
+
   _endthreadex( 0 );
   return 0;
 }
@@ -4056,10 +4297,54 @@ bool RtApiAsio :: callbackEvent( long bufferIndex )
     return SUCCESS;
   }
 
+  unsigned int nChannels, bufferBytes, i, j;
+  nChannels = stream_.nDeviceChannels[0] + stream_.nDeviceChannels[1];
+
+  // Read the input before invoking the user callback, so that the
+  // callback receives the input of this bufferSwitch (just filled by
+  // the driver), not the input of the previous one. Don't bother
+  // draining input.
+  if ( handle->drainCounter == 0 && ( stream_.mode == INPUT || stream_.mode == DUPLEX ) ) {
+
+    bufferBytes = stream_.bufferSize * formatBytes(stream_.deviceFormat[1]);
+
+    if (stream_.doConvertBuffer[1]) {
+
+      // Always interleave ASIO input data.
+      for ( i=0, j=0; i<nChannels; i++ ) {
+        if ( handle->bufferInfos[i].isInput == ASIOTrue )
+          memcpy( &stream_.deviceBuffer[j++*bufferBytes],
+                  handle->bufferInfos[i].buffers[bufferIndex],
+                  bufferBytes );
+      }
+
+      if ( stream_.doByteSwap[1] )
+        byteSwapBuffer( stream_.deviceBuffer,
+                        stream_.bufferSize * stream_.nDeviceChannels[1],
+                        stream_.deviceFormat[1] );
+      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
+
+    }
+    else {
+      for ( i=0, j=0; i<nChannels; i++ ) {
+        if ( handle->bufferInfos[i].isInput == ASIOTrue ) {
+          memcpy( &stream_.userBuffer[1][bufferBytes*j++],
+                  handle->bufferInfos[i].buffers[bufferIndex],
+                  bufferBytes );
+        }
+      }
+
+      if ( stream_.doByteSwap[1] )
+        byteSwapBuffer( stream_.userBuffer[1],
+                        stream_.bufferSize * stream_.nUserChannels[1],
+                        stream_.userFormat );
+    }
+  }
+
   // Invoke user callback to get fresh output data UNLESS we are
   // draining stream.
   if ( handle->drainCounter == 0 ) {
-    RtAudioCallback callback = (RtAudioCallback) info->callback;
+    RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
     if ( stream_.mode != INPUT && asioXRun == true ) {
@@ -4086,8 +4371,6 @@ bool RtApiAsio :: callbackEvent( long bufferIndex )
     }
   }
 
-  unsigned int nChannels, bufferBytes, i, j;
-  nChannels = stream_.nDeviceChannels[0] + stream_.nDeviceChannels[1];
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
 
     bufferBytes = stream_.bufferSize * formatBytes( stream_.deviceFormat[0] );
@@ -4131,50 +4414,9 @@ bool RtApiAsio :: callbackEvent( long bufferIndex )
     }
   }
 
-  // Don't bother draining input
-  if ( handle->drainCounter ) {
+  if ( handle->drainCounter )
     handle->drainCounter++;
-    goto unlock;
-  }
 
-  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
-
-    bufferBytes = stream_.bufferSize * formatBytes(stream_.deviceFormat[1]);
-
-    if (stream_.doConvertBuffer[1]) {
-
-      // Always interleave ASIO input data.
-      for ( i=0, j=0; i<nChannels; i++ ) {
-        if ( handle->bufferInfos[i].isInput == ASIOTrue )
-          memcpy( &stream_.deviceBuffer[j++*bufferBytes],
-                  handle->bufferInfos[i].buffers[bufferIndex],
-                  bufferBytes );
-      }
-
-      if ( stream_.doByteSwap[1] )
-        byteSwapBuffer( stream_.deviceBuffer,
-                        stream_.bufferSize * stream_.nDeviceChannels[1],
-                        stream_.deviceFormat[1] );
-      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
-
-    }
-    else {
-      for ( i=0, j=0; i<nChannels; i++ ) {
-        if ( handle->bufferInfos[i].isInput == ASIOTrue ) {
-          memcpy( &stream_.userBuffer[1][bufferBytes*j++],
-                  handle->bufferInfos[i].buffers[bufferIndex],
-                  bufferBytes );
-        }
-      }
-
-      if ( stream_.doByteSwap[1] )
-        byteSwapBuffer( stream_.userBuffer[1],
-                        stream_.bufferSize * stream_.nUserChannels[1],
-                        stream_.userFormat );
-    }
-  }
-
- unlock:
   // The following call was suggested by Malte Clasen.  While the API
   // documentation indicates it should not be required, some device
   // drivers apparently do not function correctly without it.
@@ -4193,18 +4435,18 @@ static void sampleRateChanged( ASIOSampleRate sRate )
   // audio device.
 
   RtApi *object = (RtApi *) asioCallbackInfo->object;
-  if ( object->stopStream() ) {
-    std::cerr << "\nRtApiAsio: sampleRateChanged() error (" << /*TODO object->errorText_ <<*/ ")!\n" << std::endl;
-    return;
+  if ( object->getStreamSampleRate() != sRate ) {
+    asioCallbackInfo->deviceDisconnected = true; // flag for either rate change or disconnect
+    unsigned threadId;
+    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioStopStream,
+                                               asioCallbackInfo, 0, &threadId );
   }
-
-  std::cerr << "\nRtApiAsio: driver reports sample rate changed to " << sRate << " ... stream stopped!!!\n" << std::endl;
 }
 
 static long asioMessages( long selector, long value, void* /*message*/, double* /*opt*/ )
 {
   long ret = 0;
-
+  
   switch( selector ) {
   case kAsioSelectorSupported:
     if ( value == kAsioResetRequest
@@ -4219,13 +4461,19 @@ static long asioMessages( long selector, long value, void* /*message*/, double* 
       ret = 1L;
     break;
   case kAsioResetRequest:
-    // Defer the task and perform the reset of the driver during the
-    // next "safe" situation.  You cannot reset the driver right now,
-    // as this code is called from the driver.  Reset the driver is
-    // done by completely destruct is. I.e. ASIOStop(),
-    // ASIODisposeBuffers(), Destruction Afterwards you initialize the
-    // driver again.
-    std::cerr << "\nRtApiAsio: driver reset requested!!!" << std::endl;
+    // This message is received when a device is disconnected (and
+    // perhaps when the sample rate changes). It indicates that the
+    // driver should be reset, which is accomplished by calling
+    // ASIOStop(), ASIODisposeBuffers() and removing the driver. But
+    // since this message comes from the driver, we need to let this
+    // function return before attempting to close the stream and
+    // remove the driver. Thus, we invoke a thread to initiate the
+    // stream closing.
+    asioCallbackInfo->deviceDisconnected = true; // flag for either rate change or disconnect
+    unsigned threadId;
+    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioStopStream,
+                                               asioCallbackInfo, 0, &threadId );
+    //std::cerr << "\nRtApiAsio: driver reset requested!!!" << std::endl;
     ret = 1L;
     break;
   case kAsioResyncRequest:
@@ -4355,6 +4603,7 @@ MIDL_INTERFACE( "00000000-0000-0000-0000-000000000000" ) IAudioClient3
 {
   virtual HRESULT GetSharedModeEnginePeriod( WAVEFORMATEX*, UINT32*, UINT32*, UINT32*, UINT32* ) = 0;
   virtual HRESULT InitializeSharedAudioStream( DWORD, UINT32, WAVEFORMATEX*, LPCGUID ) = 0;
+  virtual HRESULT Release() = 0;
 };
 #ifdef __CRT_UUID_DECL
 __CRT_UUID_DECL( IAudioClient3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )
@@ -4574,17 +4823,17 @@ public:
     _mediaType->SetUINT32( MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE );
 
     MFCreateMediaType( &_inputMediaType );
-    _mediaType->CopyAllItems( _inputMediaType );
+    _mediaType->CopyAllItems( _inputMediaType.Get() );
 
-    _transform->SetInputType( 0, _inputMediaType, 0 );
+    _transform->SetInputType( 0, _inputMediaType.Get(), 0 );
 
     MFCreateMediaType( &_outputMediaType );
-    _mediaType->CopyAllItems( _outputMediaType );
+    _mediaType->CopyAllItems( _outputMediaType.Get() );
 
     _outputMediaType->SetUINT32( MF_MT_AUDIO_SAMPLES_PER_SECOND, outSampleRate );
     _outputMediaType->SetUINT32( MF_MT_AUDIO_AVG_BYTES_PER_SECOND, _bytesPerSample * channelCount * outSampleRate );
 
-    _transform->SetOutputType( 0, _outputMediaType, 0 );
+    _transform->SetOutputType( 0, _outputMediaType.Get(), 0 );
 
     // 4. Send stream start messages to Resampler
 
@@ -4603,16 +4852,6 @@ public:
     // 9. Cleanup
 
     MFShutdown();
-
-    SAFE_RELEASE( _transformUnk );
-    SAFE_RELEASE( _transform );
-    SAFE_RELEASE( _mediaType );
-    SAFE_RELEASE( _inputMediaType );
-    SAFE_RELEASE( _outputMediaType );
-
-    #ifdef __IWMResamplerProps_FWD_DEFINED__
-      SAFE_RELEASE( _resamplerProps );
-    #endif
   }
 
   void Convert( char* outBuffer, const char* inBuffer, unsigned int inSampleCount, unsigned int& outSampleCount, int maxOutSampleCount = -1 )
@@ -4636,8 +4875,8 @@ public:
       outputBufferSize = ( unsigned int ) ceilf( inputBufferSize * _sampleRatio ) + ( _bytesPerSample * _channelCount );
     }
 
-    IMFMediaBuffer* rInBuffer;
-    IMFSample* rInSample;
+    ComPtr<IMFMediaBuffer> rInBuffer = NULL;
+    ComPtr<IMFSample> rInSample = NULL;
     BYTE* rInByteBuffer = NULL;
 
     // 5. Create Sample object from input data
@@ -4652,18 +4891,15 @@ public:
     rInBuffer->SetCurrentLength( inputBufferSize );
 
     MFCreateSample( &rInSample );
-    rInSample->AddBuffer( rInBuffer );
+    rInSample->AddBuffer( rInBuffer.Get() );
 
     // 6. Pass input data to Resampler
 
-    _transform->ProcessInput( 0, rInSample, 0 );
-
-    SAFE_RELEASE( rInBuffer );
-    SAFE_RELEASE( rInSample );
+    _transform->ProcessInput( 0, rInSample.Get(), 0 );
 
     // 7. Perform sample rate conversion
 
-    IMFMediaBuffer* rOutBuffer = NULL;
+    ComPtr<IMFMediaBuffer> rOutBuffer = NULL;
     BYTE* rOutByteBuffer = NULL;
 
     MFT_OUTPUT_DATA_BUFFER rOutDataBuffer;
@@ -4675,7 +4911,7 @@ public:
     memset( &rOutDataBuffer, 0, sizeof rOutDataBuffer );
     MFCreateSample( &( rOutDataBuffer.pSample ) );
     MFCreateMemoryBuffer( rBytes, &rOutBuffer );
-    rOutDataBuffer.pSample->AddBuffer( rOutBuffer );
+    rOutDataBuffer.pSample->AddBuffer( rOutBuffer.Get() );
     rOutDataBuffer.dwStreamID = 0;
     rOutDataBuffer.dwStatus = 0;
     rOutDataBuffer.pEvents = NULL;
@@ -4685,24 +4921,20 @@ public:
     if ( _transform->ProcessOutput( 0, 1, &rOutDataBuffer, &rStatus ) == MF_E_TRANSFORM_NEED_MORE_INPUT )
     {
       outSampleCount = 0;
-      SAFE_RELEASE( rOutBuffer );
       SAFE_RELEASE( rOutDataBuffer.pSample );
       return;
     }
 
     // 7.3 Write output data to outBuffer
 
-    SAFE_RELEASE( rOutBuffer );
     rOutDataBuffer.pSample->ConvertToContiguousBuffer( &rOutBuffer );
     rOutBuffer->GetCurrentLength( &rBytes );
 
     rOutBuffer->Lock( &rOutByteBuffer, NULL, NULL );
     memcpy( outBuffer, rOutByteBuffer, rBytes );
     rOutBuffer->Unlock();
-    rOutByteBuffer = NULL;
 
     outSampleCount = rBytes / _bytesPerSample / _channelCount;
-    SAFE_RELEASE( rOutBuffer );
     SAFE_RELEASE( rOutDataBuffer.pSample );
   }
 
@@ -4711,14 +4943,14 @@ private:
   unsigned int _channelCount;
   float _sampleRatio;
 
-  IUnknown* _transformUnk;
-  IMFTransform* _transform;
-  IMFMediaType* _mediaType;
-  IMFMediaType* _inputMediaType;
-  IMFMediaType* _outputMediaType;
+  ComPtr<IUnknown> _transformUnk;
+  ComPtr<IMFTransform> _transform;
+  ComPtr<IMFMediaType> _mediaType;
+  ComPtr<IMFMediaType> _inputMediaType;
+  ComPtr<IMFMediaType> _outputMediaType;
 
   #ifdef __IWMResamplerProps_FWD_DEFINED__
-    IWMResamplerProps* _resamplerProps;
+    ComPtr<IWMResamplerProps> _resamplerProps;
   #endif
 };
 
@@ -4727,10 +4959,10 @@ private:
 // A structure to hold various information related to the WASAPI implementation.
 struct WasapiHandle
 {
-  IAudioClient* captureAudioClient;
-  IAudioClient* renderAudioClient;
-  IAudioCaptureClient* captureClient;
-  IAudioRenderClient* renderClient;
+  ComPtr<IAudioClient> captureAudioClient;
+  ComPtr<IAudioClient> renderAudioClient;
+  ComPtr<IAudioCaptureClient> captureClient;
+  ComPtr<IAudioRenderClient> renderClient;
   HANDLE captureEvent;
   HANDLE renderEvent;
 
@@ -4757,31 +4989,31 @@ RtApiWasapi::RtApiWasapi()
   hr = CoCreateInstance( __uuidof( MMDeviceEnumerator ), NULL,
                          CLSCTX_ALL, __uuidof( IMMDeviceEnumerator ),
                          ( void** ) &deviceEnumerator_ );
-
-  // If this runs on an old Windows, it will fail. Ignore and proceed.
-  if ( FAILED( hr ) )
-    deviceEnumerator_ = NULL;
 }
 
 //-----------------------------------------------------------------------------
 
 RtApiWasapi::~RtApiWasapi()
 {
+  MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_CLOSED )
+  {
+    MUTEX_UNLOCK( &stream_.mutex );
     closeStream();
-
-  SAFE_RELEASE( deviceEnumerator_ );
+    MUTEX_LOCK( &stream_.mutex );
+  }
 
   // If this object previously called CoInitialize()
   if ( coInitialized_ )
     CoUninitialize();
+  MUTEX_UNLOCK( &stream_.mutex );
 }
 
 //-----------------------------------------------------------------------------
 
 unsigned int RtApiWasapi::getDefaultInputDevice( void )
 {
-  IMMDevice* devicePtr = NULL;
+  ComPtr<IMMDevice> devicePtr = NULL;
   LPWSTR defaultId = NULL;
   std::string id;
   
@@ -4803,7 +5035,6 @@ unsigned int RtApiWasapi::getDefaultInputDevice( void )
   id = convertCharPointerToStdString( defaultId );
 
  Release:
-  SAFE_RELEASE( devicePtr );
   CoTaskMemFree( defaultId );
 
   if ( !errorText_.empty() ) {
@@ -4838,7 +5069,7 @@ unsigned int RtApiWasapi::getDefaultInputDevice( void )
 
 unsigned int RtApiWasapi::getDefaultOutputDevice( void )
 {
-  IMMDevice* devicePtr = NULL;
+  ComPtr<IMMDevice> devicePtr = NULL;
   LPWSTR defaultId = NULL;
   std::string id;
   
@@ -4860,7 +5091,6 @@ unsigned int RtApiWasapi::getDefaultOutputDevice( void )
   id = convertCharPointerToStdString( defaultId );
 
  Release:
-  SAFE_RELEASE( devicePtr );
   CoTaskMemFree( defaultId );
 
   if ( !errorText_.empty() ) {
@@ -4898,9 +5128,9 @@ void RtApiWasapi::probeDevices( void )
   unsigned int captureDeviceCount = 0;
   unsigned int renderDeviceCount = 0;
   
-  IMMDeviceCollection* captureDevices = NULL;
-  IMMDeviceCollection* renderDevices = NULL;
-  IMMDevice* devicePtr = NULL;
+  ComPtr<IMMDeviceCollection> captureDevices = NULL;
+  ComPtr<IMMDeviceCollection> renderDevices = NULL;
+  ComPtr<IMMDevice> devicePtr = NULL;
 
   LPWSTR defaultCaptureId = NULL;
   LPWSTR defaultRenderId = NULL;
@@ -4949,36 +5179,28 @@ void RtApiWasapi::probeDevices( void )
 
   // Get the default capture device Id.
   hr = deviceEnumerator_->GetDefaultAudioEndpoint( eCapture, eConsole, &devicePtr );
-  if ( FAILED( hr ) ) {
-    errorText_ = "RtApiWasapi::probeDevices: Unable to retrieve default capture device handle.";
-    goto Exit;
+  if ( SUCCEEDED( hr) ) {
+    hr = devicePtr->GetId( &defaultCaptureId );
+    if ( FAILED( hr ) ) {
+      errorText_ = "RtApiWasapi::probeDevices: Unable to get default capture device Id.";
+      goto Exit;
+    }
+    defaultCaptureString = convertCharPointerToStdString( defaultCaptureId );
   }
 
-  hr = devicePtr->GetId( &defaultCaptureId );
-  if ( FAILED( hr ) ) {
-    errorText_ = "RtApiWasapi::probeDevices: Unable to get default capture device Id.";
-    goto Exit;
-  }
-  defaultCaptureString = convertCharPointerToStdString( defaultCaptureId );
-  
   // Get the default render device Id.
-  SAFE_RELEASE( devicePtr );
   hr = deviceEnumerator_->GetDefaultAudioEndpoint( eRender, eConsole, &devicePtr );
-  if ( FAILED( hr ) ) {
-    errorText_ = "RtApiWasapi::probeDevices: Unable to retrieve default render device handle.";
-    goto Exit;
+  if ( SUCCEEDED( hr) ) {
+    hr = devicePtr->GetId( &defaultRenderId );
+    if ( FAILED( hr ) ) {
+      errorText_ = "RtApiWasapi::probeDevices: Unable to get default render device Id.";
+      goto Exit;
+    }
+    defaultRenderString = convertCharPointerToStdString( defaultRenderId );
   }
-
-  hr = devicePtr->GetId( &defaultRenderId );
-  if ( FAILED( hr ) ) {
-    errorText_ = "RtApiWasapi::probeDevices: Unable to get default render device Id.";
-    goto Exit;
-  }
-  defaultRenderString = convertCharPointerToStdString( defaultRenderId );
   
   // Collect device IDs with mode.
   for ( unsigned int n=0; n<nDevices; n++ ) {
-    SAFE_RELEASE( devicePtr );
     if ( n < renderDeviceCount ) {
       hr = renderDevices->Item( n, &devicePtr );
       if ( FAILED( hr ) ) {
@@ -5052,9 +5274,6 @@ void RtApiWasapi::probeDevices( void )
 
  Exit:
   // Release all references
-  SAFE_RELEASE( captureDevices );
-  SAFE_RELEASE( renderDevices );
-  SAFE_RELEASE( devicePtr );
 
   CoTaskMemFree( defaultCaptureId );
   CoTaskMemFree( defaultRenderId );
@@ -5072,9 +5291,9 @@ void RtApiWasapi::probeDevices( void )
 bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, bool isCaptureDevice )
 {
   PROPVARIANT deviceNameProp;
-  IMMDevice* devicePtr = NULL;
-  IAudioClient* audioClient = NULL;
-  IPropertyStore* devicePropStore = NULL;
+  ComPtr<IMMDevice> devicePtr = NULL;
+  ComPtr<IAudioClient> audioClient = NULL;
+  ComPtr<IPropertyStore> devicePropStore = NULL;
 
   WAVEFORMATEX* deviceFormat = NULL;
   WAVEFORMATEX* closestMatchFormat = NULL;
@@ -5176,10 +5395,6 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
   // Release all references
   PropVariantClear( &deviceNameProp );
 
-  SAFE_RELEASE( devicePtr );
-  SAFE_RELEASE( audioClient );
-  SAFE_RELEASE( devicePropStore );
-
   CoTaskMemFree( deviceFormat );
   CoTaskMemFree( closestMatchFormat );
 
@@ -5192,21 +5407,22 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
 
 void RtApiWasapi::closeStream( void )
 {
+  MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiWasapi::closeStream: No open stream to close.";
     error( RTAUDIO_WARNING );
+    MUTEX_UNLOCK( &stream_.mutex );
     return;
   }
 
   if ( stream_.state != STREAM_STOPPED )
+  {
+    MUTEX_UNLOCK( &stream_.mutex );
     stopStream();
+    MUTEX_LOCK( &stream_.mutex );
+  }
 
   // clean up stream memory
-  SAFE_RELEASE( ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient )
-  SAFE_RELEASE( ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient )
-
-  SAFE_RELEASE( ( ( WasapiHandle* ) stream_.apiHandle )->captureClient )
-  SAFE_RELEASE( ( ( WasapiHandle* ) stream_.apiHandle )->renderClient )
 
   if ( ( ( WasapiHandle* ) stream_.apiHandle )->captureEvent )
     CloseHandle( ( ( WasapiHandle* ) stream_.apiHandle )->captureEvent );
@@ -5230,18 +5446,20 @@ void RtApiWasapi::closeStream( void )
   }
 
   clearStreamInfo();
-  //stream_.state = STREAM_CLOSED;
+  MUTEX_UNLOCK( &stream_.mutex );
 }
 
 //-----------------------------------------------------------------------------
 
 RtAudioErrorType RtApiWasapi::startStream( void )
 {
+  MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiWasapi::startStream(): the stream is already running!";
     else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
       errorText_ = "RtApiWasapi::startStream(): the stream is stopping or closed!";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_WARNING );
   }
 
@@ -5259,12 +5477,14 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 
   if ( !stream_.callbackInfo.thread ) {
     errorText_ = "RtApiWasapi::startStream: Unable to instantiate callback thread.";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_THREAD_ERROR );
   }
   else {
     SetThreadPriority( ( void* ) stream_.callbackInfo.thread, stream_.callbackInfo.priority );
     ResumeThread( ( void* ) stream_.callbackInfo.thread );
   }
+  MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
 }
 
@@ -5272,11 +5492,13 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 
 RtAudioErrorType RtApiWasapi::stopStream( void )
 {
+  MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiWasapi::stopStream(): the stream is already stopped!";
     else if ( stream_.state == STREAM_CLOSED )
       errorText_ = "RtApiWasapi::stopStream(): the stream is closed!";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_WARNING );
   }
 
@@ -5288,10 +5510,12 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
   // close thread handle
   if ( stream_.callbackInfo.thread && !CloseHandle( ( void* ) stream_.callbackInfo.thread ) ) {
     errorText_ = "RtApiWasapi::stopStream: Unable to close callback thread.";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_THREAD_ERROR );
   }
 
   stream_.callbackInfo.thread = (ThreadHandle) NULL;
+  MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
 }
 
@@ -5299,11 +5523,13 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
 
 RtAudioErrorType RtApiWasapi::abortStream( void )
 {
+  MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiWasapi::abortStream(): the stream is already stopped!";
     else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
       errorText_ = "RtApiWasapi::abortStream(): the stream is stopping or closed!";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_WARNING );
   }
     
@@ -5315,10 +5541,12 @@ RtAudioErrorType RtApiWasapi::abortStream( void )
   // close thread handle
   if ( stream_.callbackInfo.thread && !CloseHandle( ( void* ) stream_.callbackInfo.thread ) ) {
     errorText_ = "RtApiWasapi::abortStream: Unable to close callback thread.";
+    MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_THREAD_ERROR );
   }
 
   stream_.callbackInfo.thread = (ThreadHandle) NULL;
+  MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
 }
 
@@ -5329,8 +5557,9 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
                                    RtAudioFormat format, unsigned int* bufferSize,
                                    RtAudio::StreamOptions* options )
 {
+  MUTEX_LOCK( &stream_.mutex );
   bool methodResult = FAILURE;
-  IMMDevice* devicePtr = NULL;
+  ComPtr<IMMDevice> devicePtr = NULL;
   WAVEFORMATEX* deviceFormat = NULL;
   unsigned int bufferBytes;
   stream_.state = STREAM_STOPPED;
@@ -5350,11 +5579,13 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   RtAudioErrorType errorType = RTAUDIO_INVALID_USE;
   if ( id.empty() ) {
     errorText_ = "RtApiWasapi::probeDeviceOpen: the device ID was not found!";
+    MUTEX_UNLOCK( &stream_.mutex );
     return FAILURE;
   }
 
   if ( isInput && mode != INPUT ) {
     errorText_ = "RtApiWasapi::probeDeviceOpen: deviceId specified does not support output mode.";
+    MUTEX_UNLOCK( &stream_.mutex );
     return FAILURE;
   }
 
@@ -5364,6 +5595,7 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   HRESULT hr = deviceEnumerator_->GetDevice( (LPWSTR)temp.c_str(), &devicePtr );
   if ( FAILED( hr ) ) {
     errorText_ = "RtApiWasapi::probeDeviceOpen: Unable to retrieve device handle.";
+    MUTEX_UNLOCK( &stream_.mutex );
     return FAILURE;
   }
   
@@ -5372,7 +5604,7 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     stream_.apiHandle = ( void* ) new WasapiHandle();
 
   if ( isInput ) {
-    IAudioClient*& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
+    ComPtr<IAudioClient>& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
 
     hr = devicePtr->Activate( __uuidof( IAudioClient ), CLSCTX_ALL,
                               NULL, ( void** ) &captureAudioClient );
@@ -5394,13 +5626,15 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // If an output device and is configured for loopback (input mode)
   if ( isInput == false && mode == INPUT ) {
     // If renderAudioClient is not initialised, initialise it now
-    IAudioClient*& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
+    ComPtr<IAudioClient>& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
     if ( !renderAudioClient ) {
+      MUTEX_UNLOCK( &stream_.mutex );
       probeDeviceOpen( deviceId, OUTPUT, channels, firstChannel, sampleRate, format, bufferSize, options );
+      MUTEX_LOCK( &stream_.mutex );
     }
 
     // Retrieve captureAudioClient from our stream handle.
-    IAudioClient*& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
+    ComPtr<IAudioClient>& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
 
     hr = devicePtr->Activate( __uuidof( IAudioClient ), CLSCTX_ALL,
                               NULL, ( void** ) &captureAudioClient );
@@ -5422,7 +5656,7 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // If output device and is configured for output.
   if ( isInput == false && mode == OUTPUT ) {
     // If renderAudioClient is already initialised, don't initialise it again
-    IAudioClient*& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
+    ComPtr<IAudioClient>& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
     if ( renderAudioClient ) {
       methodResult = SUCCESS;
       goto Exit;
@@ -5505,15 +5739,20 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
  Exit:
   //clean up
-  SAFE_RELEASE( devicePtr );
   CoTaskMemFree( deviceFormat );
 
   // if method failed, close the stream
   if ( methodResult == FAILURE )
+  {
+    MUTEX_UNLOCK( &stream_.mutex );
     closeStream();
+    MUTEX_LOCK( &stream_.mutex );
+  }
 
   if ( !errorText_.empty() )
     error( errorType );
+
+  MUTEX_UNLOCK( &stream_.mutex );
   return methodResult;
 }
 
@@ -5552,10 +5791,10 @@ void RtApiWasapi::wasapiThread()
 
   HRESULT hr;
 
-  IAudioClient* captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
-  IAudioClient* renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
-  IAudioCaptureClient* captureClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureClient;
-  IAudioRenderClient* renderClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderClient;
+  ComPtr<IAudioClient> captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
+  ComPtr<IAudioClient> renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
+  ComPtr<IAudioCaptureClient> captureClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureClient;
+  ComPtr<IAudioRenderClient> renderClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderClient;
   HANDLE captureEvent = ( ( WasapiHandle* ) stream_.apiHandle )->captureEvent;
   HANDLE renderEvent = ( ( WasapiHandle* ) stream_.apiHandle )->renderEvent;
 
@@ -5569,7 +5808,7 @@ void RtApiWasapi::wasapiThread()
   WasapiResampler* renderResampler = NULL;
 
   // declare local stream variables
-  RtAudioCallback callback = ( RtAudioCallback ) stream_.callbackInfo.callback;
+  RtAudioCallback callback = stream_.callbackInfo.callback;
   BYTE* streamBuffer = NULL;
   DWORD captureFlags = 0;
   unsigned int bufferFrameCount = 0;
@@ -5615,7 +5854,7 @@ void RtApiWasapi::wasapiThread()
     captureSrRatio = ( ( float ) captureFormat->nSamplesPerSec / stream_.sampleRate );
 
     if ( !captureClient ) {
-      IAudioClient3* captureAudioClient3 = nullptr;
+      ComPtr<IAudioClient3> captureAudioClient3 = nullptr;
       captureAudioClient->QueryInterface( __uuidof( IAudioClient3 ), ( void** ) &captureAudioClient3 );
       if ( captureAudioClient3 && !loopbackEnabled )
       {
@@ -5726,7 +5965,7 @@ void RtApiWasapi::wasapiThread()
     renderSrRatio = ( ( float ) renderFormat->nSamplesPerSec / stream_.sampleRate );
 
     if ( !renderClient ) {
-      IAudioClient3* renderAudioClient3 = nullptr;
+      ComPtr<IAudioClient3> renderAudioClient3 = nullptr;
       renderAudioClient->QueryInterface( __uuidof( IAudioClient3 ), ( void** ) &renderAudioClient3 );
       if ( renderAudioClient3 )
       {
@@ -6012,7 +6251,11 @@ void RtApiWasapi::wasapiThread()
     if ( captureAudioClient ) {
       // if the callback input buffer was not pulled from captureBuffer, wait for next capture event
       if ( !callbackPulled ) {
-        WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, INFINITE );
+        // Bounded, as in Microsoft's event-driven WASAPI samples: a device that
+        // stops signaling (one removed mid-stream) must not hold this thread, and
+        // stopStream() waiting for it, for good. After a timeout the loop goes on
+        // and finds the stream stopping or the device gone.
+        WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, 2000 );
       }
 
       // Get capture buffer from stream
@@ -6068,7 +6311,7 @@ void RtApiWasapi::wasapiThread()
     if ( renderAudioClient ) {
       // if the callback output buffer was not pushed to renderBuffer, wait for next render event
       if ( callbackPulled && !callbackPushed ) {
-        WaitForSingleObject( renderEvent, INFINITE );
+        WaitForSingleObject( renderEvent, 2000 ); // bounded, as above
       }
 
       // Get render buffer from stream
@@ -7262,7 +7505,7 @@ void RtApiDs :: callbackEvent()
   // Invoke user callback to get fresh output data UNLESS we are
   // draining stream.
   if ( handle->drainCounter == 0 ) {
-    RtAudioCallback callback = (RtAudioCallback) info->callback;
+    RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
     if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
@@ -7818,26 +8061,26 @@ void RtApiAlsa :: probeDevices( void )
   snd_pcm_info_t *pcminfo;
   snd_ctl_card_info_alloca(&ctlinfo);
   snd_pcm_info_alloca(&pcminfo);
-  std::vector<std::string> deviceIds;
-  std::vector<std::string> deviceNames;
+  // First element isthe device hw ID, second is the device "pretty name"
+  std::vector<std::pair<std::string, std::string>> deviceID_prettyName;
   snd_pcm_stream_t stream;
   std::string defaultDeviceName;
 
   // Add the default interface if available.
   result = snd_ctl_open( &handle, "default", 0 );
   if (result == 0) {
-    deviceIds.push_back( "default" );
-    deviceNames.push_back( "Default ALSA Device" );
-    defaultDeviceName = deviceNames[0];
+    deviceID_prettyName.push_back({"default", "Default ALSA Device"});
+    defaultDeviceName = deviceID_prettyName[0].second;
     snd_ctl_close( handle );
+    snd_config_update_free_global();
   }
 
   // Add the Pulse interface if available.
   result = snd_ctl_open( &handle, "pulse", 0 );
   if (result == 0) {
-    deviceIds.push_back( "pulse" );
-    deviceNames.push_back( "PulseAudio Sound Server" );
+    deviceID_prettyName.push_back({"pulse",  "PulseAudio Sound Server"});
     snd_ctl_close( handle );
+    snd_config_update_free_global();
   }
   
   // Count cards and devices and get ascii identifiers.
@@ -7892,59 +8135,88 @@ void RtApiAlsa :: probeDevices( void )
         else continue;
       }
       sprintf( name, "hw:%s,%d", snd_ctl_card_info_get_id(ctlinfo), device );
-      deviceIds.push_back( name );
+      std::string id(name);
       sprintf( name, "%s (%s)", snd_ctl_card_info_get_name(ctlinfo), snd_pcm_info_get_id(pcminfo) );
-      deviceNames.push_back( name );
+      std::string prettyName(name);
+      deviceID_prettyName.push_back( {id, prettyName} );
       if ( card == 0 && device == 0 && defaultDeviceName.empty() )
         defaultDeviceName = name;
     }
   nextcard:
-    if ( handle )
+    if ( handle ) {
       snd_ctl_close( handle );
+      snd_config_update_free_global();
+    }
     snd_card_next( &card );
   }
 
-  if ( deviceIds.size() == 0 ) {
+  if ( deviceID_prettyName.size() == 0 ) {
     deviceList_.clear();
-    deviceIds_.clear();
+    deviceIdPairs_.clear();
     return;
   }
 
-  // Fill or update the deviceList_ and also save a corresponding list of Ids.
-  unsigned int m, n;
-  for ( n=0; n<deviceNames.size(); n++ ) {
-    for ( m=0; m<deviceList_.size(); m++ ) {
-      if ( deviceList_[m].name == deviceNames[n] )
-        break; // We already have this device.
-    }
-    if ( m == deviceList_.size() ) { // new device
-      RtAudio::DeviceInfo info;
-      info.name = deviceNames[n];
-      if ( probeDeviceInfo( info, deviceIds[n] ) == false ) continue; // ignore if probe fails
-      info.ID = currentDeviceId_++;  // arbitrary internal device ID
-      if ( info.name == defaultDeviceName ) {
-        if ( info.outputChannels > 0 ) info.isDefaultOutput = true;
-        if ( info.inputChannels > 0 ) info.isDefaultInput = true;
-      }
-      deviceList_.push_back( info );
-      deviceIds_.push_back( deviceIds[n] );
-      // I don't see that ALSA provides property listeners to know if
-      // devices are removed or added.
-    }
-  }
-
-  // Remove any devices left in the list that are no longer available.
-  for ( std::vector<RtAudio::DeviceInfo>::iterator it=deviceList_.begin(); it!=deviceList_.end(); ) {
-    for ( m=0; m<deviceNames.size(); m++ ) {
-      if ( (*it).name == deviceNames[m] ) {
-        ++it;
+  // Clean removed devices
+  for ( auto it = deviceIdPairs_.begin(); it != deviceIdPairs_.end(); ) {
+    bool found = false;
+    for ( auto& d: deviceID_prettyName ) {
+      if ( d.first == (*it).first ) {
+        found = true;
         break;
       }
     }
-    if ( m == deviceNames.size() ) { // not found so remove it from our list
-      it = deviceList_.erase( it );
-      deviceIds_.erase( deviceIds_.begin() + distance(deviceList_.begin(), it ) );
+
+    if ( found )
+      ++it;
+    else
+      it = deviceIdPairs_.erase(it);
+  }
+
+  // Fill or update the deviceList_ and also save a corresponding list of Ids.
+  for ( auto& d : deviceID_prettyName ) {
+    bool found = false;
+    for ( auto& dID : deviceIdPairs_ ) {
+      if ( d.first == dID.first ) {
+        found = true;
+        break; // We already have this device.
+      }
     }
+
+    if ( found )
+      continue;
+
+    // new device
+    RtAudio::DeviceInfo info;
+    info.name = d.second;
+    if ( probeDeviceInfo( info, d.first ) == false ) continue; // ignore if probe fails
+    info.ID = currentDeviceId_++;  // arbitrary internal device ID
+    if ( info.name == defaultDeviceName ) {
+      if ( info.outputChannels > 0 ) info.isDefaultOutput = true;
+      if ( info.inputChannels > 0 ) info.isDefaultInput = true;
+    }
+    deviceList_.push_back( info );
+    deviceIdPairs_.push_back({d.first, info.ID});
+    // I don't see that ALSA provides property listeners to know if
+    // devices are removed or added.
+  }
+
+  // Remove any devices left in the list that are no longer available.
+  for ( std::vector<RtAudio::DeviceInfo>::iterator it=deviceList_.begin(); it!=deviceList_.end(); )
+  {
+    auto itID = deviceIdPairs_.begin();
+    while ( itID != deviceIdPairs_.end() ) {
+      if ( (*it).ID == (*itID).second ) {
+        break;
+      }
+      ++itID;
+    }
+
+    if ( itID == deviceIdPairs_.end() ) {
+      // not found so remove it from our list
+      it = deviceList_.erase( it );
+    }
+    else
+      ++it;
   }
 }
 
@@ -7973,6 +8245,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   result = snd_pcm_hw_params_any( phandle, params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: snd_pcm_hw_params error for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -7984,6 +8257,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   result = snd_pcm_hw_params_get_channels_max( params, &value );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: error getting device (" << name << ") output channels, " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -7991,6 +8265,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   }
   info.outputChannels = value;
   snd_pcm_close( phandle );
+  snd_config_update_free_global();
 
  captureProbe:
   stream = SND_PCM_STREAM_CAPTURE;
@@ -8009,6 +8284,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   result = snd_pcm_hw_params_any( phandle, params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: snd_pcm_hw_params error for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -8019,6 +8295,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   result = snd_pcm_hw_params_get_channels_max( params, &value );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: error getting device (" << name << ") input channels, " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -8027,6 +8304,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   }
   info.inputChannels = value;
   snd_pcm_close( phandle );
+  snd_config_update_free_global();
 
   // If device opens for both playback and capture, we determine the channels.
   if ( info.outputChannels > 0 && info.inputChannels > 0 )
@@ -8056,6 +8334,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   result = snd_pcm_hw_params_any( phandle, params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: snd_pcm_hw_params error for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -8074,6 +8353,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   }
   if ( info.sampleRates.size() == 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: no supported sample rates found for device (" << name << ").";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -8092,6 +8372,9 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   format = SND_PCM_FORMAT_S24;
   if ( snd_pcm_hw_params_test_format( phandle, params, format ) == 0 )
     info.nativeFormats |= RTAUDIO_SINT24;
+  format = SND_PCM_FORMAT_S24_3LE;
+  if ( snd_pcm_hw_params_test_format( phandle, params, format ) == 0 )
+    info.nativeFormats |= RTAUDIO_SINT24;
   format = SND_PCM_FORMAT_S32;
   if ( snd_pcm_hw_params_test_format( phandle, params, format ) == 0 )
     info.nativeFormats |= RTAUDIO_SINT32;
@@ -8105,6 +8388,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
   // Check that we have at least one supported format
   if ( info.nativeFormats == 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceInfo: pcm device (" << name << ") data format not supported by RtAudio.";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
@@ -8113,6 +8397,7 @@ bool RtApiAlsa :: probeDeviceInfo( RtAudio::DeviceInfo& info, std::string name )
 
   // Close the device and return
   snd_pcm_close( phandle );
+  snd_config_update_free_global();
   return true;
 }
 
@@ -8132,9 +8417,9 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 #endif
 
   std::string name;
-  for ( unsigned int m=0; m<deviceList_.size(); m++ ) {
-    if ( deviceList_[m].ID == deviceId ) {
-      name = deviceIds_[m];
+  for ( auto& id : deviceIdPairs_) {
+    if ( id.second == deviceId ) {
+      name = id.first;
       break;
     }
   }
@@ -8163,6 +8448,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_any( phandle, hw_params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error getting pcm device (" << name << ") parameters, " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8197,6 +8483,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting pcm device (" << name << ") access, " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8263,6 +8550,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   // If we get here, no supported format was found.
   snd_pcm_close( phandle );
+  snd_config_update_free_global();
   errorStream_ << "RtApiAlsa::probeDeviceOpen: pcm device (" << name << ") data format not supported by RtAudio.";
   errorText_ = errorStream_.str();
   return FAILURE;
@@ -8271,6 +8559,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_set_format( phandle, hw_params, deviceFormat );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting pcm device (" << name << ") data format, " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8284,6 +8573,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       stream_.doByteSwap[mode] = true;
     else if (result < 0) {
       snd_pcm_close( phandle );
+      snd_config_update_free_global();
       errorStream_ << "RtApiAlsa::probeDeviceOpen: error getting pcm device (" << name << ") endian-ness, " << snd_strerror( result ) << ".";
       errorText_ = errorStream_.str();
       return FAILURE;
@@ -8294,6 +8584,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_set_rate_near( phandle, hw_params, (unsigned int*) &sampleRate, 0 );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting sample rate on device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8307,6 +8598,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   unsigned int deviceChannels = value;
   if ( result < 0 || deviceChannels < channels + firstChannel ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: requested channel parameters not supported by device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8315,6 +8607,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_get_channels_min( hw_params, &value );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error getting minimum channels for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8327,6 +8620,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_set_channels( phandle, hw_params, deviceChannels );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting channels for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8338,6 +8632,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_set_period_size_near( phandle, hw_params, &periodSize, &dir );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting period size for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8352,6 +8647,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params_set_periods_near( phandle, hw_params, &periods, &dir );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error setting periods for device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8361,6 +8657,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // MUST be the same in both directions!
   if ( stream_.mode == OUTPUT && mode == INPUT && *bufferSize != stream_.bufferSize ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: system error setting buffer size for duplex stream on device (" << name << ").";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8372,6 +8669,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_hw_params( phandle, hw_params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error installing hardware configuration on device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8403,6 +8701,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = snd_pcm_sw_params( phandle, sw_params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
+    snd_config_update_free_global();
     errorStream_ << "RtApiAlsa::probeDeviceOpen: error installing software configuration on device (" << name << "), " << snd_strerror( result ) << ".";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -8554,18 +8853,32 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
   }
 
+  snd_config_update_free_global();
   return SUCCESS;
 
  error:
   if ( apiInfo ) {
     pthread_cond_destroy( &apiInfo->runnable_cv );
-    if ( apiInfo->handles[0] ) snd_pcm_close( apiInfo->handles[0] );
-    if ( apiInfo->handles[1] ) snd_pcm_close( apiInfo->handles[1] );
+    bool pcm_closed = false;
+    if ( apiInfo->handles[0] ) {
+      snd_pcm_close( apiInfo->handles[0] );
+      pcm_closed = true;
+    }
+    if ( apiInfo->handles[1] ) {
+      snd_pcm_close( apiInfo->handles[1] );
+      pcm_closed = true;
+    }
+    if ( pcm_closed ) {
+      snd_config_update_free_global();
+    }
     delete apiInfo;
     stream_.apiHandle = 0;
   }
 
-  if ( phandle) snd_pcm_close( phandle );
+  if ( phandle) {
+    snd_pcm_close( phandle );
+    snd_config_update_free_global();
+  } 
 
   for ( int i=0; i<2; i++ ) {
     if ( stream_.userBuffer[i] ) {
@@ -8611,8 +8924,18 @@ void RtApiAlsa :: closeStream()
 
   if ( apiInfo ) {
     pthread_cond_destroy( &apiInfo->runnable_cv );
-    if ( apiInfo->handles[0] ) snd_pcm_close( apiInfo->handles[0] );
-    if ( apiInfo->handles[1] ) snd_pcm_close( apiInfo->handles[1] );
+    bool pcm_closed = false;
+    if ( apiInfo->handles[0] ){
+      snd_pcm_close( apiInfo->handles[0] );
+      pcm_closed = true;
+    }
+    if ( apiInfo->handles[1] ){
+      snd_pcm_close( apiInfo->handles[1] );
+      pcm_closed = true;
+    }
+    if ( pcm_closed ) {
+      snd_config_update_free_global();
+    }
     delete apiInfo;
     stream_.apiHandle = 0;
   }
@@ -8801,7 +9124,7 @@ void RtApiAlsa :: callbackEvent()
   }
 
   int doStopStream = 0;
-  RtAudioCallback callback = (RtAudioCallback) stream_.callbackInfo.callback;
+  RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
   if ( stream_.mode != INPUT && apiInfo->xrun[0] == true ) {
@@ -9396,14 +9719,14 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   if ( stream_.doConvertBuffer[mode] ) setConvertInfo( mode, firstChannel );
 
   if ( !stream_.apiHandle ) {
-    PulseAudioHandle *pah = new PulseAudioHandle;
-    if ( !pah ) {
+    PulseAudioHandle *pah2 = new PulseAudioHandle;
+    if ( !pah2 ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error allocating memory for handle.";
       goto error;
     }
 
-    stream_.apiHandle = pah;
-    if ( pthread_cond_init( &pah->runnable_cv, NULL ) != 0 ) {
+    stream_.apiHandle = pah2;
+    if ( pthread_cond_init( &pah2->runnable_cv, NULL ) != 0 ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error creating condition variable.";
       goto error;
     }
@@ -9416,7 +9739,10 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
     pa_buffer_attr buffer_attr;
   case INPUT:
     buffer_attr.fragsize = bufferBytes;
-    buffer_attr.maxlength = -1;
+    if ( options && options->numberOfBuffers > 0 )
+      buffer_attr.maxlength = bufferBytes * (options->numberOfBuffers + 1);
+    else
+      buffer_attr.maxlength = bufferBytes * 4;
 
     pah->s_rec = pa_simple_new( NULL, streamName.c_str(), PA_STREAM_RECORD,
                                 dev_input, "Record", &ss, NULL, &buffer_attr, &error );
@@ -9520,6 +9846,17 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
  
  error:
   if ( pah && stream_.callbackInfo.isRunning ) {
+    // The callback thread started for the first half of a duplex stream is
+    // waiting on runnable_cv: stop and join it before destroying the
+    // condition variable (as closeStream does), then free the open streams.
+    stream_.callbackInfo.isRunning = false;
+    MUTEX_LOCK( &stream_.mutex );
+    pah->runnable = true;
+    pthread_cond_signal( &pah->runnable_cv );
+    MUTEX_UNLOCK( &stream_.mutex );
+    pthread_join( pah->thread, 0 );
+    if ( pah->s_play ) pa_simple_free( pah->s_play );
+    if ( pah->s_rec ) pa_simple_free( pah->s_rec );
     pthread_cond_destroy( &pah->runnable_cv );
     delete pah;
     stream_.apiHandle = 0;
@@ -9602,7 +9939,7 @@ void RtApiPulse::callbackEvent( void )
     return;
   }
 
-  RtAudioCallback callback = (RtAudioCallback) stream_.callbackInfo.callback;
+  RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
   int doStopStream = callback( stream_.userBuffer[OUTPUT], stream_.userBuffer[INPUT],
@@ -10615,7 +10952,7 @@ void RtApiOss :: callbackEvent()
 
   // Invoke user callback to get fresh output data.
   int doStopStream = 0;
-  RtAudioCallback callback = (RtAudioCallback) stream_.callbackInfo.callback;
+  RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
   if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
@@ -10751,6 +11088,1152 @@ static void *ossCallbackHandler( void *ptr )
 //******************** End of __LINUX_OSS__ *********************//
 #endif
 
+#if defined(__LINUX_PIPE__)
+
+// base class for callback user data objects. in addition to any data needed
+// within the callback, each object keeps track of the internal PipeWire object
+// associated with the callback, as well as a hook that needs to stay allocated
+// until the callback will no longer be called by PipeWire.
+struct CallbackData
+{
+  virtual ~CallbackData() {};
+};
+
+// holds data that is shared between all event callbacks. also keeps track of 
+// all the allocated event callback data objects so that they can be freed
+// once all the callbacks have been executed.
+struct EventData : public CallbackData
+{
+  ~EventData() override
+  {
+    for ( const CallbackData *data : datas )
+    {
+      delete data;
+    }
+  }
+
+  void sync()
+  {
+    seq = pw_core_sync( core, PW_ID_CORE, seq );
+  }
+
+  void addData( CallbackData *data )
+  {
+    datas.push_back( data );
+  }
+
+  pw_main_loop *loop;
+  pw_core *core;
+  pw_registry *registry;
+
+  pw_device_events deviceEvents;
+  pw_node_events nodeEvents;
+  pw_metadata_events metaEvents;
+
+  std::string defaultOutput;
+  std::string defaultInput;
+
+  std::vector<RtAudio::DeviceInfo> oldInfos;
+  std::vector<RtAudio::DeviceInfo> newInfos;
+
+  int seq = 0;
+
+private:
+  std::vector<CallbackData *> datas;
+
+};
+
+// holds information about connected devices. allows the device parameter
+// callback to access information about the associated device.
+struct DeviceData : CallbackData
+{
+  DeviceData( EventData *eventData, pw_device *device ) :
+    eventData(eventData), device(device) {}
+
+  ~DeviceData() override
+  {
+    free( name );
+
+    pw_proxy_destroy( (pw_proxy *)device );
+  }
+
+  EventData *eventData;
+
+  pw_device *device;
+
+  uint32_t id;
+
+  char *name = nullptr;
+
+  spa_hook listener;
+};
+
+// holds information about device nodes (sources and sinks). allows the node
+// parameter callback to access information about the associated node and
+// device.
+struct NodeData : CallbackData
+{
+  NodeData( EventData *eventData, pw_node *node ) :
+    eventData(eventData), node(node) {}
+
+  ~NodeData() override
+  {
+    free( name );
+
+    pw_proxy_destroy( (pw_proxy *)node );
+  }
+
+  EventData *eventData;
+
+  pw_node *node;
+
+  uint32_t device;
+
+  char *name = nullptr;
+
+  spa_hook listener;
+};
+
+// no actual information is stored here, just the necessary internal objects
+// described above.
+struct MetaData : CallbackData
+{
+  MetaData( EventData *eventData, pw_metadata *meta ) :
+    eventData(eventData), meta(meta) {}
+
+  ~MetaData() override
+  {
+    pw_proxy_destroy( (pw_proxy *)meta );
+  }
+
+  EventData *eventData;
+
+  pw_metadata *meta;
+
+  spa_hook listener;
+};
+
+// this callback runs after all the other callbacks have been executed,
+// signaling the main loop function to return. only runs when probing devices.
+void coreEvent( void *data, uint32_t id, int seq )
+{
+  EventData *eventData = (EventData *)data;
+
+  if ( id == PW_ID_CORE && seq == eventData->seq )
+  {
+    pw_main_loop_quit( eventData->loop );
+  }
+}
+
+// this callback runs first when connecting to the PipeWire server,
+// orchestrating the other necessary callbacks. only runs when probing devices.
+void registryEvent( void *data, uint32_t id, uint32_t permissions,
+                    const char *type, uint32_t version, const spa_dict *props )
+{
+  EventData *eventData = (EventData *)data;
+
+  if ( !strncmp( type, PW_TYPE_INTERFACE_Device, 26 ) )
+  {
+    pw_device *device = (pw_device *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_DEVICE, 0 );
+
+    DeviceData *deviceData = new DeviceData( eventData, device );
+
+    pw_device_add_listener( device, &deviceData->listener, &eventData->deviceEvents, deviceData );
+
+    eventData->addData( deviceData );
+    eventData->sync();
+  }
+
+  else if ( !strncmp( type, PW_TYPE_INTERFACE_Node, 24 ) )
+  {
+    pw_node *node = (pw_node *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_NODE, 0 );
+
+    NodeData *nodeData = new NodeData( eventData, node );
+
+    pw_node_add_listener( node, &nodeData->listener, &eventData->nodeEvents, nodeData );
+
+    eventData->addData( nodeData );
+    eventData->sync();
+  }
+
+  else if ( !strncmp( type, PW_TYPE_INTERFACE_Metadata, 28 ) )
+  {
+    pw_metadata *meta = (pw_metadata *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_METADATA, 0 );
+
+    MetaData *metaData = new MetaData( eventData, meta );
+
+    pw_metadata_add_listener( meta, &metaData->listener, &eventData->metaEvents, metaData );
+
+    eventData->addData( metaData );
+    eventData->sync();
+  }
+}
+
+// helper for extracting the default input/output node names, which are
+// reported as JSON by PipeWire.
+std::string jsonGetName( const char *json )
+{
+  spa_json iter;
+
+  const char *val;
+
+  int length = spa_json_begin( &iter, json, 256, &val );
+
+  spa_json sub;
+
+  spa_json_enter( &iter, &sub );
+
+  char key[5];
+
+  while ( ( length = spa_json_object_next( &sub, key, 5, &val ) ) > 0 )
+  {
+    if ( !strncmp( key, "name", 5 ) )
+    {
+      char name[256];
+
+      spa_json_parse_string( val, length, name );
+
+      return name;
+    }
+  }
+
+  return "";
+}
+
+// this callback is used to identify the default input and output devices,
+// which are not reported during the device or node info callbacks. only runs
+// when probing devices.
+int metaProperty( void *data, uint32_t subject, const char *key,
+                  const char *type, const char *value )
+{
+  MetaData *metaData = (MetaData *)data;
+
+  if ( !strncmp( key, "default.audio.source", 21 ) )
+  {
+    metaData->eventData->defaultInput = jsonGetName( value );
+  }
+
+  else if ( !strncmp( key, "default.audio.sink", 19 ) )
+  {
+    metaData->eventData->defaultOutput = jsonGetName( value );
+  }
+
+  return 0;
+}
+
+// this callback runs when a connected device is identified, providing basic
+// information about the device. if the device has not yet been probed, this
+// callback also requests further information to determine whether or not it
+// should be added to the list of probed devices. only runs when probing
+// devices.
+void deviceInfo( void *data, const pw_device_info *info )
+{
+  DeviceData *deviceData = (DeviceData *)data;
+
+  for ( const RtAudio::DeviceInfo &rtInfo : deviceData->eventData->oldInfos )
+  {
+    if ( rtInfo.ID == info->id )
+    {
+      deviceData->eventData->newInfos.push_back( rtInfo );
+
+      return;
+    }
+  }
+
+  deviceData->id = info->id;
+
+  // contrary to what you might think, "nick" is the full readable name of the
+  // device, whereas "name" is its internal identifier.
+  if ( const char *nick = spa_dict_lookup( info->props, PW_KEY_DEVICE_NICK ) )
+  {
+    deviceData->name = strdup( nick );
+  }
+
+  else
+  {
+    deviceData->name = strdup( spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) );
+  }
+
+  pw_device_enum_params( deviceData->device, deviceData->eventData->seq,
+                         SPA_PARAM_EnumRoute, 0, -1, nullptr );
+
+  deviceData->eventData->sync();
+}
+
+// this callback runs after identifying a new unprobed device. currently, it is
+// only used to determine whether a device is available for streaming, which
+// cannot be determined from the previous info callback. if the device is
+// available, it is added to the list of probed devices. only runs when probing
+// devices.
+void deviceParam( void *data, int seq, uint32_t id, uint32_t index,
+                  uint32_t next, const spa_pod *param )
+{
+  DeviceData *deviceData = (DeviceData *)data;
+
+  spa_param_availability available = SPA_PARAM_AVAILABILITY_no;
+
+  spa_pod_parse_object( param, SPA_TYPE_OBJECT_ParamRoute, nullptr,
+                        SPA_PARAM_ROUTE_available, SPA_POD_Id( &available ) );
+
+  if ( available == SPA_PARAM_AVAILABILITY_no )
+  {
+    return;
+  }
+
+  for ( const RtAudio::DeviceInfo &info : deviceData->eventData->newInfos )
+  {
+    if ( info.ID == deviceData->id )
+    {
+      return;
+    }
+  }
+
+  RtAudio::DeviceInfo info;
+
+  info.ID = deviceData->id;
+  info.name = deviceData->name;
+  // all streams in PipeWire run at 48000 Hz; input at other sample rates is
+  // resampled as it is received.
+  info.preferredSampleRate = 48000;
+  // PipeWire streams are virtual, so they accept any format, regardless of
+  // what the device claims to support.
+  info.nativeFormats = RTAUDIO_SINT8 | RTAUDIO_SINT16 | RTAUDIO_SINT24 |
+                       RTAUDIO_SINT32 | RTAUDIO_FLOAT32 | RTAUDIO_FLOAT64;
+
+  deviceData->eventData->newInfos.push_back( info );
+}
+
+// this callback runs for each node (source or sink) within a device once it is
+// identified. if an associated device is found, this callback requests further
+// information about the node. only runs when probing devices.
+void nodeInfo( void *data, const pw_node_info *info )
+{
+  NodeData *nodeData = (NodeData *)data;
+
+  const char *device = spa_dict_lookup( info->props, PW_KEY_DEVICE_ID );
+
+  if ( !device )
+  {
+    return;
+  }
+
+  nodeData->name = strdup( spa_dict_lookup( info->props, PW_KEY_NODE_NAME ) );
+  nodeData->device = strtoul( device, nullptr, 10 );
+
+  pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
+                       SPA_PARAM_EnumFormat, 0, -1, nullptr );
+
+  pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
+                       SPA_PARAM_PortConfig, 0, -1, nullptr );
+
+  nodeData->eventData->sync();
+}
+
+// this callback gathers further information about a node, including its sample
+// rate and direction (input/output). if the associated device was previously
+// added to the list of devices, its DeviceInfo entry is updated with this new
+// information. only runs when probing devices.
+void nodeParam( void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
+                const spa_pod *param )
+{
+  NodeData *nodeData = (NodeData *)data;
+
+  if ( id == SPA_PARAM_EnumFormat )
+  {
+    spa_media_type type = SPA_MEDIA_TYPE_unknown;
+
+    int32_t rate = -1;
+
+    spa_pod_parse_object( param, SPA_TYPE_OBJECT_Format, nullptr,
+                          SPA_FORMAT_mediaType, SPA_POD_Id( &type ),
+                          SPA_FORMAT_AUDIO_rate, SPA_POD_Int( &rate ) );
+
+    if ( type != SPA_MEDIA_TYPE_audio || rate == -1 )
+    {
+      return;
+    }
+
+    for ( RtAudio::DeviceInfo& info : nodeData->eventData->newInfos )
+    {
+      if ( info.ID == nodeData->device )
+      {
+        info.currentSampleRate = rate;
+
+        break;
+      }
+    }
+  }
+
+  else if ( id == SPA_PARAM_PortConfig )
+  {
+    spa_direction direction;
+
+    spa_pod_parse_object( param, SPA_TYPE_OBJECT_ParamPortConfig, nullptr,
+                          SPA_PARAM_PORT_CONFIG_direction, SPA_POD_Id( &direction ) );
+
+    for ( RtAudio::DeviceInfo& info : nodeData->eventData->newInfos )
+    {
+      if ( info.ID == nodeData->device )
+      {
+        // "direction" here is from the perspective of the port, not the node.
+        // an "input port" is one that receives input from its node, which
+        // corresponds to audio output from that node.
+        if ( direction == SPA_DIRECTION_INPUT )
+        {
+          info.outputChannels = SPA_AUDIO_MAX_CHANNELS;
+
+          if ( nodeData->eventData->defaultOutput == nodeData->name )
+          {
+            info.isDefaultOutput = true;
+          }
+        }
+
+        else
+        {
+          info.inputChannels = SPA_AUDIO_MAX_CHANNELS;
+
+          if ( nodeData->eventData->defaultInput == nodeData->name )
+          {
+            info.isDefaultInput = true;
+          }
+        }
+
+        if ( info.outputChannels > 0 && info.inputChannels > 0 )
+        {
+          info.duplexChannels = SPA_AUDIO_MAX_CHANNELS;
+        }
+
+        break;
+      }
+    }
+  }
+}
+
+RtApiPipe :: RtApiPipe()
+{
+  inputEvents.version = PW_VERSION_STREAM_EVENTS;
+  inputEvents.process = processInput;
+  inputEvents.state_changed = inputStateChanged;
+  inputEvents.add_buffer = inputAddBuffer;
+  
+  outputEvents.version = PW_VERSION_STREAM_EVENTS;
+  outputEvents.process = processOutput;
+
+  pw_init( nullptr, nullptr );
+}
+
+RtApiPipe :: ~RtApiPipe()
+{
+  if ( stream_.state == STREAM_RUNNING )
+  {
+    stopStream();
+  }
+
+  if ( stream_.state == STREAM_STOPPED )
+  {
+    closeStream();
+  }
+
+  pw_deinit();
+}
+
+void RtApiPipe :: closeStream( void )
+{
+  if ( stream_.state == STREAM_CLOSED )
+  {
+    errorText_ = "RtApiPipe::closeStream(): no open stream to close!";
+
+    error( RTAUDIO_WARNING );
+
+    return;
+  }
+
+  pw_thread_loop_lock( loop );
+
+  if ( input )
+  {
+    pw_stream_destroy( input );
+  }
+
+  if ( output )
+  {
+    pw_stream_destroy( output );
+  }
+
+  if ( link )
+  {
+    pw_proxy_destroy( (pw_proxy *)link );
+  }
+
+  pw_thread_loop_unlock( loop );
+  pw_core_disconnect( core );
+  pw_context_destroy( context );
+  pw_thread_loop_destroy( loop );
+
+  free( inputBuffer );
+
+  inputBuffer = nullptr;
+
+  input = nullptr;
+  output = nullptr;
+  link = nullptr;
+  core = nullptr;
+  context = nullptr;
+  loop = nullptr;
+
+  stream_.state = STREAM_CLOSED;
+};
+
+RtAudioErrorType RtApiPipe :: startStream( void )
+{
+  if ( stream_.state != STREAM_STOPPED )
+  {
+    if ( stream_.state == STREAM_RUNNING )
+    {
+      errorText_ = "RtApiPipe::startStream: the stream is already running!";
+    }
+
+    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
+    {
+      errorText_ = "RtApiPipe::startStream: the stream is stopping or closed!";
+    }
+
+    return error( RTAUDIO_WARNING );
+  }
+
+  if ( input )
+  {
+    if ( const int result = pw_stream_set_active( input, true ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
+
+      return error( RTAUDIO_SYSTEM_ERROR );
+    }
+  }
+
+  if ( output )
+  {
+    if ( const int result = pw_stream_set_active( output, true ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::startStream: failed to activate output stream: " + std::string( spa_strerror( result ) );
+
+      return error( RTAUDIO_SYSTEM_ERROR );
+    }
+  }
+
+  stream_.callbackInfo.isRunning = true;
+
+  if ( const int result = pw_thread_loop_start( loop ) )
+  {
+    pw_thread_loop_unlock( loop );
+
+    errorText_ = "RtApiPipe::startStream: failed to start main loop: " + std::string( spa_strerror( result ) );
+
+    return error( RTAUDIO_SYSTEM_ERROR );
+  }
+
+  pw_thread_loop_unlock( loop );
+
+  return RTAUDIO_NO_ERROR;
+}
+
+RtAudioErrorType RtApiPipe :: stopStream( void )
+{
+  stream_.state = STREAM_STOPPING;
+
+  pw_thread_loop_lock( loop );
+
+  if ( input )
+  {
+    if ( const int result = pw_stream_set_active( input, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+
+    if ( const int result = pw_stream_flush( input, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to flush input stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+  }
+
+  if ( output )
+  {
+    if ( const int result = pw_stream_set_active( output, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+
+    if ( const int result = pw_stream_flush( output, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to flush output stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+  }
+
+  pw_thread_loop_unlock( loop );
+  pw_thread_loop_stop( loop );
+  pw_thread_loop_lock( loop );
+
+  stream_.state = STREAM_STOPPED;
+  stream_.callbackInfo.isRunning = false;
+
+  return RTAUDIO_NO_ERROR;
+}
+
+RtAudioErrorType RtApiPipe :: abortStream( void )
+{
+  if ( stream_.state != STREAM_RUNNING )
+  {
+    if ( stream_.state == STREAM_STOPPED )
+    {
+      errorText_ = "RtApiPipe::abortStream(): the stream is already stopped!";
+    }
+    
+    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
+    {
+      errorText_ = "RtApiPipe::abortStream(): the stream is stopping or closed!";
+    }
+
+    return error( RTAUDIO_WARNING );
+  }
+
+  pw_thread_loop_lock( loop );
+
+  if ( input )
+  {
+    if ( const int result = pw_stream_set_active( input, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+  }
+
+  if ( output )
+  {
+    if ( const int result = pw_stream_set_active( output, false ) )
+    {
+      pw_thread_loop_unlock( loop );
+
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
+
+      return RTAUDIO_SYSTEM_ERROR;
+    }
+  }
+
+  pw_thread_loop_unlock( loop );
+  pw_thread_loop_stop( loop );
+  pw_thread_loop_lock( loop );
+
+  stream_.state = STREAM_STOPPED;
+  stream_.callbackInfo.isRunning = false;
+
+  return RTAUDIO_NO_ERROR;
+}
+
+// this callback runs before the input stream (if created) begins streaming. if
+// an output stream has already been connected, meaning that the user requested
+// a duplex stream, this callback links the two streams so that their buffers
+// and callbacks are synchronized.
+void RtApiPipe :: inputStateChanged( void *data, pw_stream_state old,
+                                     pw_stream_state state, const char *error )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( state == PW_STREAM_STATE_PAUSED && api->output &&
+       pw_stream_get_state(api->output, nullptr) == PW_STREAM_STATE_PAUSED )
+  {
+    if ( !pw_context_load_module( api->context, "libpipewire-module-link-factory",
+                                  nullptr, nullptr ) )
+    {
+      api->errorText_ = "RtApiPipe::inputStateChanged: failed to load link factory module.";
+
+      api->error( RTAUDIO_SYSTEM_ERROR );
+
+      return;
+    }
+
+    char inputId[11];
+    char outputId[11];
+
+    snprintf( inputId, 11, "%u", pw_stream_get_node_id( api->input ) );
+    snprintf( outputId, 11, "%u", pw_stream_get_node_id( api->output ) );
+
+    pw_properties *linkProps = pw_properties_new
+    (
+      PW_KEY_LINK_INPUT_NODE, inputId,
+      PW_KEY_LINK_OUTPUT_NODE, outputId,
+      nullptr
+    );
+
+    api->link = (pw_link *)pw_core_create_object( api->core, "link-factory",
+                                                  PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
+                                                  &linkProps->dict, 0 );
+
+    if ( !api->link )
+    {
+      api->errorText_ = "RtApiPipe::inputStateChanged: failed to link input and output streams.";
+
+      api->error( RTAUDIO_SYSTEM_ERROR );
+    }
+
+    pw_properties_free( linkProps );
+  }
+}
+
+// this callback runs when an internal buffer is allocated for the input stream
+// (if created), allowing RtAudio to allocate an equivalent buffer to pass
+// input data into the output callback for duplex streams. this buffer cannot
+// be pre-allocated when the stream is created, because PipeWire may request
+// a larger buffer size than expected as the program runs.
+void RtApiPipe :: inputAddBuffer( void *data, pw_buffer *buffer )
+{
+  ((RtApiPipe *)data)->inputBuffer = malloc( buffer->buffer->datas[0].maxsize );
+}
+
+// this is the audio callback for input streams. if an output stream exists,
+// this callback writes the input data into a separate buffer that will be read
+// by the upcoming output callback. otherwise, it calls the user's audio
+// callback with the internal input data.
+void RtApiPipe :: processInput( void *data )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  pw_buffer *input = pw_stream_dequeue_buffer( api->input );
+
+  if ( api->output )
+  {
+    memcpy( api->inputBuffer, input->buffer->datas[0].data, input->buffer->datas[0].chunk->size );
+
+    pw_stream_queue_buffer( api->input, input );
+  }
+
+  else
+  {
+    const unsigned int size = api->formatBytes( api->stream_.deviceFormat[1] );
+    const unsigned int stride = size * api->stream_.nDeviceChannels[1];
+
+    CallbackInfo &info = api->stream_.callbackInfo;
+
+    const int result = info.callback( nullptr, input->buffer->datas[0].data,
+                                      input->buffer->datas[0].chunk->size / stride,
+                                      input->time, api->stream_.streamTime,
+                                      info.userData );
+
+    pw_stream_queue_buffer( api->input, input );
+
+    if (result == 1)
+    {
+      api->stopStream();
+    }
+
+    if (result == 2)
+    {
+      api->abortStream();
+    }
+  }
+}
+
+// this is the audio callback for output streams. since it runs second for
+// duplex streams, it always calls the user's audio callback regardless of
+// whether or not an input stream exists; the contents of the input buffer are
+// either null or were determined beforehand in the input stream callback. note
+// that "runs second" is just a conceptual ordering enforced by this API;
+// although PipeWire guarantees that the input and output callbacks will
+// be evenly interleaved for linked streams, it does not guarantee that the
+// input callback will be called first.
+void RtApiPipe :: processOutput( void *data )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  pw_buffer *output = pw_stream_dequeue_buffer( api->output );
+
+  if ( !output || ( api->input && !api->inputBuffer ) )
+  {
+    pw_stream_queue_buffer( api->output, output );
+
+    return;
+  }
+
+  void *dest = output->buffer->datas[0].data;
+
+  const unsigned int size = api->formatBytes( api->stream_.deviceFormat[0] );
+
+  CallbackInfo &info = api->stream_.callbackInfo;
+
+  const int result = info.callback( dest, api->inputBuffer, output->requested,
+                                    output->time, api->stream_.streamTime,
+                                    info.userData );
+
+  const int32_t stride = size * api->stream_.nDeviceChannels[0];
+
+  output->buffer->datas[0].chunk->offset = 0;
+  output->buffer->datas[0].chunk->stride = stride;
+  output->buffer->datas[0].chunk->size = output->requested * stride;
+
+  pw_stream_queue_buffer( api->output, output );
+
+  if (result == 1)
+  {
+    api->stopStream();
+  }
+
+  if (result == 2)
+  {
+    api->abortStream();
+  }
+}
+
+void RtApiPipe :: probeDevices( void )
+{
+  pw_main_loop *loop = pw_main_loop_new( nullptr );
+
+  if ( !loop )
+  {
+    errorText_ = "RtApiPipe::probeDevices: failed to create main loop.";
+
+    error( RTAUDIO_SYSTEM_ERROR );
+
+    return;
+  }
+
+  pw_context *context = pw_context_new( pw_main_loop_get_loop( loop ), nullptr, 0 );
+
+  if ( !context )
+  {
+    pw_main_loop_destroy( loop );
+
+    errorText_ = "RtApiPipe::probeDevices: failed to create context.";
+
+    error( RTAUDIO_SYSTEM_ERROR );
+
+    return;
+  }
+
+  pw_core *core = pw_context_connect( context, nullptr, 0 );
+
+  if ( !core )
+  {
+    pw_context_destroy( context );
+    pw_main_loop_destroy( loop );
+
+    errorText_ = "RtApiPipe::probeDevices: failed to connect to context.";
+
+    error( RTAUDIO_SYSTEM_ERROR );
+
+    return;
+  }
+
+  pw_registry *registry = pw_core_get_registry( core, PW_VERSION_REGISTRY, 0 );
+
+  if ( !registry )
+  {
+    pw_core_disconnect( core );
+    pw_context_destroy( context );
+    pw_main_loop_destroy( loop );
+
+    errorText_ = "RtApiPipe::probeDevices: failed to get registry.";
+
+    error( RTAUDIO_SYSTEM_ERROR );
+
+    return;
+  }
+
+  spa_hook coreListener = { 0 };
+
+  pw_core_events coreEvents = { 0 };
+
+  coreEvents.done = coreEvent;
+
+  EventData eventData;
+
+  eventData.loop = loop;
+  eventData.core = core;
+  eventData.registry = registry;
+
+  pw_core_add_listener( core, &coreListener, &coreEvents, &eventData );
+
+  spa_hook registryListener = { 0 };
+
+  pw_registry_events registryEvents = { 0 };
+
+  registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
+  registryEvents.global = registryEvent;
+
+  pw_registry_add_listener( registry, &registryListener, &registryEvents, &eventData );
+
+  eventData.metaEvents.version = PW_VERSION_METADATA_EVENTS;
+  eventData.metaEvents.property = metaProperty;
+
+  eventData.deviceEvents.version = PW_VERSION_DEVICE_EVENTS;
+  eventData.deviceEvents.info = deviceInfo;
+  eventData.deviceEvents.param = deviceParam;
+
+  eventData.nodeEvents.version = PW_VERSION_NODE_EVENTS;
+  eventData.nodeEvents.info = nodeInfo;
+  eventData.nodeEvents.param = nodeParam;
+
+  eventData.oldInfos = deviceList_;
+
+  eventData.sync();
+
+  if ( const int result = pw_main_loop_run( loop ) )
+  {
+    errorText_ = "RtApiPipe::probeDevices: failed to run main loop.";
+
+    error( RTAUDIO_SYSTEM_ERROR );
+  }
+
+  spa_hook_remove( &registryListener );
+  spa_hook_remove( &coreListener );
+
+  pw_proxy_destroy( (pw_proxy *)registry );
+  pw_core_disconnect( core );
+  pw_context_destroy( context );
+  pw_main_loop_destroy( loop );
+
+  deviceList_.clear();
+
+  for ( RtAudio::DeviceInfo& info : eventData.newInfos )
+  {
+    // all PipeWire streams run at 48000 Hz internally, but they are virtual,
+    // so they accept any sample rate and resample data as it is received.
+    for ( unsigned int i = 0; i < MAX_SAMPLE_RATES; i++ )
+    {
+      info.sampleRates.push_back( SAMPLE_RATES[i] );
+    }
+
+    deviceList_.push_back( info );
+  }
+}
+
+bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
+                                   unsigned int firstChannel, unsigned int sampleRate,
+                                   RtAudioFormat format, unsigned int *bufferSize,
+                                   RtAudio::StreamOptions *options )
+{
+  if ( !loop )
+  {
+    loop = pw_thread_loop_new( "rtaudio", nullptr );
+
+    if ( !loop )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to create main loop.";
+
+      return FAILURE;
+    }
+
+    pw_thread_loop_lock( loop );
+
+    context = pw_context_new( pw_thread_loop_get_loop( loop ), nullptr, 0 );
+
+    if ( !context )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to create context.";
+
+      return FAILURE;
+    }
+
+    core = pw_context_connect( context, nullptr, 0 );
+
+    if ( !core )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to connect to context.";
+
+      return FAILURE;
+    }
+  }
+
+  char latencyStr[13];
+
+  // this latency is mostly a suggestion to PipeWire, and does not necessarily
+  // indicate the actual buffer size that will be used when the stream is
+  // running. due to PipeWire's flexible and virtual nature, streams can
+  // interact with each other and affect latencies and buffer sizes as the
+  // program runs, so there's no way to ensure a fixed buffer size in all
+  // cases.
+  snprintf( latencyStr, 13, "%d/%d", *bufferSize, sampleRate );
+
+  const bool interleaved = !options || ( options->flags & RTAUDIO_NONINTERLEAVED ) != RTAUDIO_NONINTERLEAVED;
+
+  unsigned int flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                       PW_STREAM_FLAG_RT_PROCESS;
+
+  if ( options && ( options->flags & RTAUDIO_HOG_DEVICE ) == RTAUDIO_HOG_DEVICE )
+  {
+    flags |= PW_STREAM_FLAG_EXCLUSIVE;
+  }
+
+  uint8_t buffer[1024];
+
+  spa_pod_builder builder = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
+
+  const spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT
+  (
+    .format = interleaved ? iFormats.at(format) : pFormats.at(format),
+    .rate = sampleRate,
+    .channels = channels
+  );
+
+  const spa_pod *streamParams[1] =
+  {
+    spa_format_audio_raw_build( &builder, SPA_PARAM_EnumFormat, &info )
+  };
+
+  if ( mode == INPUT )
+  {
+    pw_properties *inputProps = pw_properties_new
+    (
+      PW_KEY_MEDIA_TYPE, "Audio",
+      PW_KEY_MEDIA_CATEGORY, "Capture",
+      PW_KEY_MEDIA_ROLE, "DSP",
+      PW_KEY_NODE_LATENCY, latencyStr,
+      nullptr
+    );
+
+    if ( options && ( options->flags & RTAUDIO_SCHEDULE_REALTIME ) == RTAUDIO_SCHEDULE_REALTIME )
+    {
+      char priority[256];
+
+      snprintf(priority, 256, "%d", options->priority);
+
+      spa_dict_item items[1] =
+      {
+        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+      };
+
+      const spa_dict dict = SPA_DICT(items, 1);
+
+      pw_properties_add(inputProps, &dict);
+    }
+
+    input = pw_stream_new( core, "rtaudio-input", inputProps );
+
+    if ( !input )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to create input stream.";
+
+      return FAILURE;
+    }
+
+    pw_stream_add_listener( input, &inputListener, &inputEvents, this );
+    
+    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, deviceId,
+                                               (pw_stream_flags)flags, streamParams, 1 ) )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
+
+      return FAILURE;
+    }
+
+    stream_.deviceFormat[1] = format;
+    stream_.deviceId[1] = deviceId;
+    stream_.deviceInterleaved[1] = interleaved;
+    stream_.doByteSwap[1] = false;
+    stream_.doConvertBuffer[1] = false;
+    stream_.latency[1] = *bufferSize / sampleRate;
+    stream_.nDeviceChannels[1] = channels;
+    stream_.nUserChannels[1] = channels;
+  }
+
+  else if ( mode == OUTPUT )
+  {
+    pw_properties *outputProps = pw_properties_new
+    (
+      PW_KEY_MEDIA_TYPE, "Audio",
+      PW_KEY_MEDIA_CATEGORY, "Playback",
+      PW_KEY_MEDIA_ROLE, "DSP",
+      PW_KEY_NODE_LATENCY, latencyStr,
+      nullptr
+    );
+
+    if ( options && ( options->flags & RTAUDIO_SCHEDULE_REALTIME ) == RTAUDIO_SCHEDULE_REALTIME )
+    {
+      char priority[256];
+
+      snprintf(priority, 256, "%d", options->priority);
+
+      spa_dict_item items[1] =
+      {
+        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+      };
+
+      const spa_dict dict = SPA_DICT(items, 1);
+
+      pw_properties_add(outputProps, &dict);
+    }
+
+    output = pw_stream_new( core, "rtaudio-output", outputProps );
+
+    if ( !output )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to create output stream.";
+
+      return FAILURE;
+    }
+
+    pw_stream_add_listener( output, &outputListener, &outputEvents, this );
+    
+    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, deviceId,
+                                               (pw_stream_flags)flags, streamParams, 1 ) )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
+
+      return FAILURE;
+    }
+
+    stream_.deviceFormat[0] = format;
+    stream_.deviceId[0] = deviceId;
+    stream_.deviceInterleaved[0] = interleaved;
+    stream_.doByteSwap[0] = false;
+    stream_.doConvertBuffer[0] = false;
+    stream_.latency[0] = *bufferSize / sampleRate;
+    stream_.nDeviceChannels[0] = channels;
+    stream_.nUserChannels[0] = channels;
+  }
+
+  if ( stream_.mode == UNINITIALIZED )
+  {
+    stream_.mode = mode;
+    stream_.bufferSize = *bufferSize;
+    stream_.nBuffers = 1;
+    stream_.sampleRate = sampleRate;
+    stream_.userFormat = format;
+    stream_.userInterleaved = interleaved;
+  }
+
+  else
+  {
+    stream_.mode = DUPLEX;
+  }
+
+  return SUCCESS;
+}
+
+//******************** End of __LINUX_PIPE__ ********************//
+#endif
+
 
 // *************************************************** //
 //
@@ -10828,12 +12311,10 @@ unsigned int RtApi :: formatBytes( RtAudioFormat format )
 {
   if ( format == RTAUDIO_SINT16 )
     return 2;
-  else if ( format == RTAUDIO_SINT32 || format == RTAUDIO_FLOAT32 )
+  else if ( format == RTAUDIO_SINT32 || format == RTAUDIO_FLOAT32 || format == RTAUDIO_SINT24)
     return 4;
   else if ( format == RTAUDIO_FLOAT64 )
     return 8;
-  else if ( format == RTAUDIO_SINT24 )
-    return 3;
   else if ( format == RTAUDIO_SINT8 )
     return 1;
 
@@ -11115,7 +12596,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
           // Use llround() which returns `long long` which is guaranteed to be at least 64 bits.
-          out[info.outOffset[j]] = (Int32) std::min(std::llround(in[info.inOffset[j]] * 2147483648.f), 2147483647LL);
+          out[info.outOffset[j]] = (Int32) std::max(std::min(std::llround(in[info.inOffset[j]] * 2147483648.f), 2147483647LL), -2147483648LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11125,7 +12606,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float64 *in = (Float64 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (Int32) std::min(std::llround(in[info.inOffset[j]] * 2147483648.0), 2147483647LL);
+          out[info.outOffset[j]] = (Int32) std::max(std::min(std::llround(in[info.inOffset[j]] * 2147483648.0), 2147483647LL), -2147483648LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11182,7 +12663,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float32 *in = (Float32 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (Int32) std::min(std::llround(in[info.inOffset[j]] * 8388608.f), 8388607LL);
+          out[info.outOffset[j]] = (Int32) std::max(std::min(std::llround(in[info.inOffset[j]] * 8388608.f), 8388607LL), -8388608LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11192,7 +12673,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float64 *in = (Float64 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (Int32) std::min(std::llround(in[info.inOffset[j]] * 8388608.0), 8388607LL);
+          out[info.outOffset[j]] = (Int32) std::max(std::min(std::llround(in[info.inOffset[j]] * 8388608.0), 8388607LL), -8388608LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11247,7 +12728,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float32 *in = (Float32 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (Int16) std::min(std::llround(in[info.inOffset[j]] * 32768.f), 32767LL);
+          out[info.outOffset[j]] = (Int16) std::max(std::min(std::llround(in[info.inOffset[j]] * 32768.f), 32767LL), -32768LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11257,7 +12738,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float64 *in = (Float64 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (Int16) std::min(std::llround(in[info.inOffset[j]] * 32768.0), 32767LL);
+          out[info.outOffset[j]] = (Int16) std::max(std::min(std::llround(in[info.inOffset[j]] * 32768.0), 32767LL), -32768LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11311,7 +12792,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float32 *in = (Float32 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (signed char) std::min(std::llround(in[info.inOffset[j]] * 128.f), 127LL);
+          out[info.outOffset[j]] = (signed char) std::max(std::min(std::llround(in[info.inOffset[j]] * 128.f), 127LL), -128LL);
         }
         in += info.inJump;
         out += info.outJump;
@@ -11321,7 +12802,7 @@ void RtApi :: convertBuffer( char *outBuffer, char *inBuffer, ConvertInfo &info 
       Float64 *in = (Float64 *)inBuffer;
       for (unsigned int i=0; i<stream_.bufferSize; i++) {
         for (j=0; j<info.channels; j++) {
-          out[info.outOffset[j]] = (signed char) std::min(std::llround(in[info.inOffset[j]] * 128.0), 127LL);
+          out[info.outOffset[j]] = (signed char) std::max(std::min(std::llround(in[info.inOffset[j]] * 128.0), 127LL), -128LL);
         }
         in += info.inJump;
         out += info.outJump;

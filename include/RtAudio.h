@@ -11,7 +11,7 @@
     RtAudio WWW site: http://www.music.mcgill.ca/~gary/rtaudio/
 
     RtAudio: realtime audio i/o C++ classes
-    Copyright (c) 2001-2022 Gary P. Scavone
+    Copyright (c) 2001-2023 Gary P. Scavone
 
     Permission is hereby granted, free of charge, to any person
     obtaining a copy of this software and associated documentation files
@@ -46,7 +46,24 @@
 #ifndef __RTAUDIO_H
 #define __RTAUDIO_H
 
-#define RTAUDIO_VERSION "6.0.0beta1"
+#define RTAUDIO_VERSION_MAJOR 6
+#define RTAUDIO_VERSION_MINOR 0
+#define RTAUDIO_VERSION_PATCH 1
+#define RTAUDIO_VERSION_BETA  0
+
+#define RTAUDIO_TOSTRING2(n) #n
+#define RTAUDIO_TOSTRING(n) RTAUDIO_TOSTRING2(n)
+
+#if RTAUDIO_VERSION_BETA > 0
+    #define RTAUDIO_VERSION RTAUDIO_TOSTRING(RTAUDIO_VERSION_MAJOR) \
+                        "." RTAUDIO_TOSTRING(RTAUDIO_VERSION_MINOR) \
+                        "." RTAUDIO_TOSTRING(RTAUDIO_VERSION_PATCH) \
+                     "beta" RTAUDIO_TOSTRING(RTAUDIO_VERSION_BETA)
+#else
+    #define RTAUDIO_VERSION RTAUDIO_TOSTRING(RTAUDIO_VERSION_MAJOR) \
+                        "." RTAUDIO_TOSTRING(RTAUDIO_VERSION_MINOR) \
+                        "." RTAUDIO_TOSTRING(RTAUDIO_VERSION_PATCH)
+#endif
 
 #if defined _WIN32 || defined __CYGWIN__
   #if defined(RTAUDIO_EXPORT)
@@ -66,6 +83,10 @@
 #include <vector>
 #include <iostream>
 #include <functional>
+#include <memory>
+
+namespace rt {
+namespace audio {
 
 /*! \typedef typedef unsigned long RtAudioFormat;
     \brief RtAudio data format type.
@@ -202,11 +223,12 @@ static const RtAudioStreamStatus RTAUDIO_OUTPUT_UNDERFLOW = 0x2;  // The output 
    output buffer, the function should return a value of one.  To abort
    the stream immediately, the client should return a value of two.
  */
-typedef int (*RtAudioCallback)( void *outputBuffer, void *inputBuffer,
-                                unsigned int nFrames,
-                                double streamTime,
-                                RtAudioStreamStatus status,
-                                void *userData );
+
+typedef std::function<int(void* outputBuffer, void* inputBuffer,
+                          unsigned int nFrames,
+                          double streamTime,
+                          RtAudioStreamStatus status,
+                          void* userData)> RtAudioCallback;
 
 enum RtAudioErrorType {
   RTAUDIO_NO_ERROR = 0,      /*!< No error. */
@@ -215,7 +237,7 @@ enum RtAudioErrorType {
   RTAUDIO_NO_DEVICES_FOUND,  /*!< No devices found on system. */
   RTAUDIO_INVALID_DEVICE,    /*!< An invalid device ID was specified. */
   RTAUDIO_DEVICE_DISCONNECT, /*!< A device in use was disconnected. */
-  RTAUDIO_MEMORY_ERROR,      /*!< An error occured during memory allocation. */
+  RTAUDIO_MEMORY_ERROR,      /*!< An error occurred during memory allocation. */
   RTAUDIO_INVALID_PARAMETER, /*!< An invalid parameter was specified to a function. */
   RTAUDIO_INVALID_USE,       /*!< The function was called incorrectly. */
   RTAUDIO_DRIVER_ERROR,      /*!< A system driver error occurred. */
@@ -259,6 +281,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     UNIX_JACK,      /*!< The Jack Low-Latency Audio Server API. */
     LINUX_PULSE,    /*!< The Linux PulseAudio API. */
     LINUX_OSS,      /*!< The Linux Open Sound System API. */
+    LINUX_PIPE,     /*!< The Linux PipeWire API. */
     WINDOWS_ASIO,   /*!< The Steinberg Audio Stream I/O API. */
     WINDOWS_WASAPI, /*!< The Microsoft WASAPI API. */
     WINDOWS_DS,     /*!< The Microsoft DirectSound API. */
@@ -420,7 +443,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     If a stream is running or open, it will be stopped and closed
     automatically.
   */
-  ~RtAudio();
+  ~RtAudio() { }
 
   //! Returns the audio API specifier for the current instance of RtAudio.
   RtAudio::Api getCurrentApi( void );
@@ -572,7 +595,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     non-zero RtAudioErrorType is returned by a function. This is the
     same message sent to the user-provided errorCallback function.
   */
-  const std::string getErrorText( void );
+  const std::string &getErrorText(void);
 
   //! Returns true if a stream is open and false if not.
   bool isStreamOpen( void ) const;
@@ -625,12 +648,15 @@ class RTAUDIO_DLL_PUBLIC RtAudio
 
  protected:
 
-  void openRtApi( RtAudio::Api api );
-  RtApi *rtapi_;
+  void openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback = nullptr );
+  std::shared_ptr<RtApi> rtapi_;
 };
 
+} // namespace audio
+} // namespace rt
+
 // Operating system dependent thread functionality.
-#if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(_MSC_VER)
 
   #ifndef NOMINMAX
     #define NOMINMAX
@@ -639,27 +665,38 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   #include <process.h>
   #include <stdint.h>
 
+namespace rt {
+namespace audio {
   typedef uintptr_t ThreadHandle;
   typedef CRITICAL_SECTION StreamMutex;
+} // namespace audio
+} // namespace rt
 
 #else
 
   // Using pthread library for various flavors of unix.
   #include <pthread.h>
 
+namespace rt {
+namespace audio {
   typedef pthread_t ThreadHandle;
   typedef pthread_mutex_t StreamMutex;
+} // namespace audio
+} // namespace rt
 
 #endif
 
 // Setup for "dummy" behavior if no apis specified.
 #if !(defined(__WINDOWS_DS__) || defined(__WINDOWS_ASIO__) || defined(__WINDOWS_WASAPI__) \
       || defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__) || defined(__UNIX_JACK__) \
-      || defined(__LINUX_OSS__) || defined(__MACOSX_CORE__))
+      || defined(__LINUX_OSS__) || defined(__LINUX_PIPE__) || defined(__MACOSX_CORE__))
 
   #define __RTAUDIO_DUMMY__
 
 #endif
+
+namespace rt {
+namespace audio {
 
 // This global structure type is used to pass callback information
 // between the private RtAudio stream structure and global callback
@@ -667,7 +704,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
 struct CallbackInfo {
   void *object{};    // Used as a "this" pointer.
   ThreadHandle thread{};
-  void *callback{};
+  RtAudioCallback callback{};
   void *userData{};
   void *apiInfo{};   // void pointer for API specific callback information
   bool isRunning{false};
@@ -694,7 +731,7 @@ struct CallbackInfo {
 class S24 {
 
  protected:
-  unsigned char c3[3];
+  unsigned char c3[4];
 
  public:
   S24() {}
@@ -719,11 +756,17 @@ class S24 {
 };
 #pragma pack(pop)
 
+} // namespace audio
+} // namespace rt
+
 #if defined( HAVE_GETTIMEOFDAY )
   #include <sys/time.h>
 #endif
 
 #include <sstream>
+
+namespace rt {
+namespace audio {
 
 class RTAUDIO_DLL_PUBLIC RtApi
 {
@@ -747,7 +790,7 @@ public:
   virtual RtAudioErrorType startStream( void ) = 0;
   virtual RtAudioErrorType stopStream( void ) = 0;
   virtual RtAudioErrorType abortStream( void ) = 0;
-  const std::string getErrorText( void ) const { return errorText_; }
+  const std::string &getErrorText(void) const { return errorText_; }
   long getStreamLatency( void );
   unsigned int getStreamSampleRate( void );
   virtual double getStreamTime( void ) const { return stream_.streamTime; }
@@ -900,7 +943,7 @@ inline void RtAudio :: closeStream( void ) { return rtapi_->closeStream(); }
 inline RtAudioErrorType RtAudio :: startStream( void ) { return rtapi_->startStream(); }
 inline RtAudioErrorType RtAudio :: stopStream( void )  { return rtapi_->stopStream(); }
 inline RtAudioErrorType RtAudio :: abortStream( void ) { return rtapi_->abortStream(); }
-inline const std::string RtAudio :: getErrorText( void ) { return rtapi_->getErrorText(); }
+inline const std::string &RtAudio::getErrorText(void) { return rtapi_->getErrorText(); }
 inline bool RtAudio :: isStreamOpen( void ) const { return rtapi_->isStreamOpen(); }
 inline bool RtAudio :: isStreamRunning( void ) const { return rtapi_->isStreamRunning(); }
 inline long RtAudio :: getStreamLatency( void ) { return rtapi_->getStreamLatency(); }
@@ -910,6 +953,13 @@ inline void RtAudio :: setStreamTime( double time ) { return rtapi_->setStreamTi
 inline void RtAudio :: setErrorCallback( RtAudioErrorCallback errorCallback ) { rtapi_->setErrorCallback( errorCallback ); }
 inline void RtAudio :: showWarnings( bool value ) { rtapi_->showWarnings( value ); }
 
+} // namespace audio
+} // namespace rt
+
+#endif
+
+#ifndef RTAUDIO_USE_NAMESPACE
+using namespace rt::audio;
 #endif
 
 // Indentation settings for Vim and Emacs
